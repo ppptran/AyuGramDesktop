@@ -127,29 +127,99 @@ jobs:
                 rm -rf /tmp/ada
               fi &&
 
-              if [ ! -f /usr/local/lib/libtlottie.a ] && [ ! -f /usr/local/lib64/libtlottie.a ]; then
+              if [ ! -f /usr/local/lib/libtlottie.a ]; then
                 rm -rf /tmp/rlottie &&
                 git clone --depth 1 https://github.com/desktop-app/rlottie.git /tmp/rlottie &&
+                grep -rn 'tlottie' /tmp/rlottie/ || true &&
                 cmake -S /tmp/rlottie -B /tmp/rlottie/build \
                   -DLOTTIE_MODULE=OFF \
                   -DBUILD_SHARED_LIBS=OFF \
                   -DCMAKE_BUILD_TYPE=Release &&
                 cmake --build /tmp/rlottie/build -j\$(nproc) &&
                 cmake --install /tmp/rlottie/build &&
+
+                cat > /tmp/tlottie_wrap.cpp <<'WRAPEOF'
+#include <rlottie.h>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <string>
+
+struct TLottieInstance {
+  std::unique_ptr<rlottie::Animation> anim;
+};
+
+extern \"C\" {
+
+TLottieInstance* tlottie_new_with_options(
+    const char* data,
+    const char* key,
+    const char* resource_path,
+    const char* color_replacements_json) {
+  if (!data || !*data) return nullptr;
+  auto anim = rlottie::Animation::loadFromData(
+      std::string(data),
+      key ? std::string(key) : std::string(),
+      resource_path ? std::string(resource_path) : std::string(),
+      false);
+  if (!anim) return nullptr;
+  auto* inst = new TLottieInstance{std::move(anim)};
+  return inst;
+}
+
+void tlottie_drop(TLottieInstance* inst) {
+  delete inst;
+}
+
+size_t tlottie_width(const TLottieInstance* inst) {
+  if (!inst || !inst->anim) return 0;
+  size_t w = 0, h = 0;
+  inst->anim->size(w, h);
+  return w;
+}
+
+size_t tlottie_height(const TLottieInstance* inst) {
+  if (!inst || !inst->anim) return 0;
+  size_t w = 0, h = 0;
+  inst->anim->size(w, h);
+  return h;
+}
+
+double tlottie_frame_rate(const TLottieInstance* inst) {
+  if (!inst || !inst->anim) return 60.0;
+  return inst->anim->frameRate();
+}
+
+size_t tlottie_frame_count(const TLottieInstance* inst) {
+  if (!inst || !inst->anim) return 0;
+  return inst->anim->totalFrame();
+}
+
+void tlottie_render(
+    TLottieInstance* inst,
+    size_t frame_num,
+    uint8_t* buffer,
+    size_t width,
+    size_t height,
+    size_t bytes_per_line,
+    int color_replacements_count) {
+  if (!inst || !inst->anim || !buffer || width == 0 || height == 0) return;
+  rlottie::Surface surface(
+      reinterpret_cast<uint32_t*>(buffer),
+      width,
+      height,
+      bytes_per_line);
+  inst->anim->renderSync(frame_num, surface);
+}
+
+}
+WRAPEOF
+
+                g++ -O3 -fPIC -c /tmp/tlottie_wrap.cpp -I/tmp/rlottie/inc -o /tmp/tlottie_wrap.o &&
                 mkdir -p /usr/local/lib /usr/local/lib64 &&
-                find /tmp/rlottie/build /usr/local -name '*lottie*' 2>/dev/null || true &&
-                for f in \$(find /tmp/rlottie/build -name 'lib*lottie*.a' -o -name 'lib*lottie*.so*' 2>/dev/null); do
-                  cp -av \"\$f\" /usr/local/lib/ || true
-                  cp -av \"\$f\" /usr/local/lib64/ || true
-                done &&
-                if [ -f /usr/local/lib/librlottie.a ] && [ ! -f /usr/local/lib/libtlottie.a ]; then
-                  cp -av /usr/local/lib/librlottie.a /usr/local/lib/libtlottie.a
-                fi &&
-                if [ -f /usr/local/lib64/librlottie.a ] && [ ! -f /usr/local/lib64/libtlottie.a ]; then
-                  cp -av /usr/local/lib64/librlottie.a /usr/local/lib64/libtlottie.a
-                fi &&
-                ldconfig || true &&
-                rm -rf /tmp/rlottie
+                ar rcs /usr/local/lib/libtlottie.a /tmp/tlottie_wrap.o &&
+                cp -av /usr/local/lib/libtlottie.a /usr/local/lib64/libtlottie.a &&
+                rm -rf /tmp/rlottie /tmp/tlottie_wrap.cpp /tmp/tlottie_wrap.o
               fi &&
 
               /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
