@@ -100,13 +100,14 @@ jobs:
           sudo apt install -y fakeroot dpkg-dev
 
       # ------------------------------------------------------------
-      # Build AyuGram (Docker + ccache + ada)
+      # Build AyuGram (Docker + ccache + ada + tlottie)
       # ------------------------------------------------------------
       - name: Build AyuGram binary
         run: |
           docker run --rm \
             -u root \
             -e CCACHE_DIR=/usr/src/tdesktop/.ccache \
+            -e CMAKE_BUILD_PARALLEL_LEVEL=2 \
             -v "$PWD:/usr/src/tdesktop" \
             ghcr.io/telegramdesktop/tdesktop/centos_env:latest \
             bash -c "
@@ -124,6 +125,18 @@ jobs:
                 cmake --build /tmp/ada/build -j\$(nproc) &&
                 cmake --install /tmp/ada/build &&
                 rm -rf /tmp/ada
+              fi &&
+
+              if ! find /usr/local /usr -name 'libtlottie*' 2>/dev/null | grep -q .; then
+                git clone --depth 1 https://github.com/desktop-app/rlottie.git /tmp/rlottie &&
+                cmake -S /tmp/rlottie -B /tmp/rlottie/build \
+                  -DLIB_INSTALL_DIR=lib \
+                  -DWITH_AEMU=OFF \
+                  -DCMAKE_BUILD_TYPE=Release &&
+                cmake --build /tmp/rlottie/build -j\$(nproc) &&
+                cmake --install /tmp/rlottie/build &&
+                ldconfig || true &&
+                rm -rf /tmp/rlottie
               fi &&
 
               /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
