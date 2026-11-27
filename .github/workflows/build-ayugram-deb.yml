@@ -100,132 +100,137 @@ jobs:
           sudo apt install -y fakeroot dpkg-dev
 
       # ------------------------------------------------------------
+      # Prepare tlottie C wrapper source
+      # ------------------------------------------------------------
+      - name: Prepare tlottie wrapper
+        run: |
+          set -e
+          mkdir -p out .ccache
+          cat << 'EOF' > out/tlottie_wrap.cpp
+          #include <rlottie.h>
+          #include <cstdint>
+          #include <cstring>
+          #include <memory>
+          #include <string>
+
+          struct TLottieInstance {
+            std::unique_ptr<rlottie::Animation> anim;
+          };
+
+          extern "C" {
+
+          TLottieInstance* tlottie_new_with_options(
+              const char* data,
+              const char* key,
+              const char* resource_path,
+              const char* color_replacements_json) {
+            if (!data || !*data) return nullptr;
+            auto anim = rlottie::Animation::loadFromData(
+                std::string(data),
+                key ? std::string(key) : std::string(),
+                resource_path ? std::string(resource_path) : std::string(),
+                false);
+            if (!anim) return nullptr;
+            return new TLottieInstance{std::move(anim)};
+          }
+
+          void tlottie_drop(TLottieInstance* inst) {
+            delete inst;
+          }
+
+          size_t tlottie_width(const TLottieInstance* inst) {
+            if (!inst || !inst->anim) return 0;
+            size_t w = 0, h = 0;
+            inst->anim->size(w, h);
+            return w;
+          }
+
+          size_t tlottie_height(const TLottieInstance* inst) {
+            if (!inst || !inst->anim) return 0;
+            size_t w = 0, h = 0;
+            inst->anim->size(w, h);
+            return h;
+          }
+
+          double tlottie_frame_rate(const TLottieInstance* inst) {
+            if (!inst || !inst->anim) return 60.0;
+            return inst->anim->frameRate();
+          }
+
+          size_t tlottie_frame_count(const TLottieInstance* inst) {
+            if (!inst || !inst->anim) return 0;
+            return inst->anim->totalFrame();
+          }
+
+          void tlottie_render(
+              TLottieInstance* inst,
+              size_t frame_num,
+              uint8_t* buffer,
+              size_t width,
+              size_t height,
+              size_t bytes_per_line,
+              int color_replacements_count) {
+            if (!inst || !inst->anim || !buffer || width == 0 || height == 0) return;
+            rlottie::Surface surface(
+                reinterpret_cast<uint32_t*>(buffer),
+                width,
+                height,
+                bytes_per_line);
+            inst->anim->renderSync(frame_num, surface);
+          }
+
+          }
+          EOF
+
+      # ------------------------------------------------------------
       # Build AyuGram (Docker + ccache + ada + tlottie)
       # ------------------------------------------------------------
       - name: Build AyuGram binary
         run: |
           set -e
-          mkdir -p out .ccache
-
           docker run --rm \
             -u root \
             -e CCACHE_DIR=/usr/src/tdesktop/.ccache \
             -e CMAKE_BUILD_PARALLEL_LEVEL=2 \
             -v "$PWD:/usr/src/tdesktop" \
             ghcr.io/telegramdesktop/tdesktop/centos_env:latest \
-            bash -s <<'DOCKER_EOF'
-          set -e
-          ccache -M 10G || true
-          export PATH=/usr/lib64/ccache:$PATH
+            bash -c '
+              set -e
+              ccache -M 10G || true
+              export PATH=/usr/lib64/ccache:$PATH
 
-          if [ ! -f /usr/local/lib/cmake/ada/adaConfig.cmake ] && [ ! -f /usr/local/lib64/cmake/ada/adaConfig.cmake ]; then
-            git clone --depth 1 https://github.com/ada-url/ada.git /tmp/ada
-            cmake -S /tmp/ada -B /tmp/ada/build \
-              -DADA_TESTING=OFF \
-              -DADA_TOOLS=OFF \
-              -DCMAKE_BUILD_TYPE=Release
-            cmake --build /tmp/ada/build -j$(nproc)
-            cmake --install /tmp/ada/build
-            rm -rf /tmp/ada
-          fi
+              if [ ! -f /usr/local/lib/cmake/ada/adaConfig.cmake ] && [ ! -f /usr/local/lib64/cmake/ada/adaConfig.cmake ]; then
+                git clone --depth 1 https://github.com/ada-url/ada.git /tmp/ada
+                cmake -S /tmp/ada -B /tmp/ada/build \
+                  -DADA_TESTING=OFF \
+                  -DADA_TOOLS=OFF \
+                  -DCMAKE_BUILD_TYPE=Release
+                cmake --build /tmp/ada/build -j$(nproc)
+                cmake --install /tmp/ada/build
+                rm -rf /tmp/ada
+              fi
 
-          if [ ! -f /usr/local/lib/libtlottie.a ]; then
-            rm -rf /tmp/rlottie
-            git clone --depth 1 https://github.com/desktop-app/rlottie.git /tmp/rlottie
-            cmake -S /tmp/rlottie -B /tmp/rlottie/build \
-              -DLOTTIE_MODULE=OFF \
-              -DBUILD_SHARED_LIBS=OFF \
-              -DCMAKE_BUILD_TYPE=Release
-            cmake --build /tmp/rlottie/build -j$(nproc)
-            cmake --install /tmp/rlottie/build
+              if [ ! -f /usr/local/lib/libtlottie.a ]; then
+                rm -rf /tmp/rlottie
+                git clone --depth 1 https://github.com/desktop-app/rlottie.git /tmp/rlottie
+                cmake -S /tmp/rlottie -B /tmp/rlottie/build \
+                  -DLOTTIE_MODULE=OFF \
+                  -DBUILD_SHARED_LIBS=OFF \
+                  -DCMAKE_BUILD_TYPE=Release
+                cmake --build /tmp/rlottie/build -j$(nproc)
+                cmake --install /tmp/rlottie/build
+                g++ -O3 -fPIC -c /usr/src/tdesktop/out/tlottie_wrap.cpp -I/tmp/rlottie/inc -o /tmp/tlottie_wrap.o
+                mkdir -p /usr/local/lib /usr/local/lib64
+                ar rcs /usr/local/lib/libtlottie.a /tmp/tlottie_wrap.o
+                cp -av /usr/local/lib/libtlottie.a /usr/local/lib64/libtlottie.a
+                rm -rf /tmp/rlottie /tmp/tlottie_wrap.o
+              fi
+              rm -f /usr/src/tdesktop/out/tlottie_wrap.cpp
 
-            cat > /tmp/tlottie_wrap.cpp <<'WRAP_EOF'
-#include <rlottie.h>
-#include <cstdint>
-#include <cstring>
-#include <memory>
-#include <string>
-
-struct TLottieInstance {
-  std::unique_ptr<rlottie::Animation> anim;
-};
-
-extern "C" {
-
-TLottieInstance* tlottie_new_with_options(
-    const char* data,
-    const char* key,
-    const char* resource_path,
-    const char* color_replacements_json) {
-  if (!data || !*data) return nullptr;
-  auto anim = rlottie::Animation::loadFromData(
-      std::string(data),
-      key ? std::string(key) : std::string(),
-      resource_path ? std::string(resource_path) : std::string(),
-      false);
-  if (!anim) return nullptr;
-  return new TLottieInstance{std::move(anim)};
-}
-
-void tlottie_drop(TLottieInstance* inst) {
-  delete inst;
-}
-
-size_t tlottie_width(const TLottieInstance* inst) {
-  if (!inst || !inst->anim) return 0;
-  size_t w = 0, h = 0;
-  inst->anim->size(w, h);
-  return w;
-}
-
-size_t tlottie_height(const TLottieInstance* inst) {
-  if (!inst || !inst->anim) return 0;
-  size_t w = 0, h = 0;
-  inst->anim->size(w, h);
-  return h;
-}
-
-double tlottie_frame_rate(const TLottieInstance* inst) {
-  if (!inst || !inst->anim) return 60.0;
-  return inst->anim->frameRate();
-}
-
-size_t tlottie_frame_count(const TLottieInstance* inst) {
-  if (!inst || !inst->anim) return 0;
-  return inst->anim->totalFrame();
-}
-
-void tlottie_render(
-    TLottieInstance* inst,
-    size_t frame_num,
-    uint8_t* buffer,
-    size_t width,
-    size_t height,
-    size_t bytes_per_line,
-    int color_replacements_count) {
-  if (!inst || !inst->anim || !buffer || width == 0 || height == 0) return;
-  rlottie::Surface surface(
-      reinterpret_cast<uint32_t*>(buffer),
-      width,
-      height,
-      bytes_per_line);
-  inst->anim->renderSync(frame_num, surface);
-}
-
-}
-WRAP_EOF
-
-            g++ -O3 -fPIC -c /tmp/tlottie_wrap.cpp -I/tmp/rlottie/inc -o /tmp/tlottie_wrap.o
-            mkdir -p /usr/local/lib /usr/local/lib64
-            ar rcs /usr/local/lib/libtlottie.a /tmp/tlottie_wrap.o
-            cp -av /usr/local/lib/libtlottie.a /usr/local/lib64/libtlottie.a
-            rm -rf /tmp/rlottie /tmp/tlottie_wrap.cpp /tmp/tlottie_wrap.o
-          fi
-
-          /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
-            -D TDESKTOP_API_ID=2040 \
-            -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627
-          DOCKER_EOF
+              /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
+                -D TDESKTOP_API_ID=2040 \
+                -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627
+            '
 
       # ------------------------------------------------------------
       # Fix permission after Docker
