@@ -18,7 +18,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/image/image_prepare.h"
 #include "ui/empty_userpic.h"
 #include "ui/painter.h"
-#include "styles/style_widgets.h"
+
+// AyuGram includes
+#include "ayu/ui/ayu_userpic.h"
+
 
 namespace Ui {
 
@@ -47,7 +50,10 @@ void VideoUserpicPlayer::clear() {
 	_peer = nullptr;
 }
 
-QImage VideoUserpicPlayer::frame(QSize size, not_null<PeerData*> peer) {
+QImage VideoUserpicPlayer::frame(
+		QSize size,
+		not_null<PeerData*> peer,
+		bool paused) {
 	if (!_streamed
 		|| !_streamed->player().ready()
 		|| _streamed->player().videoSize().isEmpty()
@@ -59,8 +65,20 @@ QImage VideoUserpicPlayer::frame(QSize size, not_null<PeerData*> peer) {
 	request.outer = request.resize = size * ratio;
 
 	const auto broadcast = peer->monoforumBroadcast();
+	const auto peerShape = broadcast
+		? Ui::PeerUserpicShape::Monoforum
+		: peer->isForum()
+		? Ui::PeerUserpicShape::Forum
+		: Ui::PeerUserpicShape::Circle;
+	const auto ayuOverride = AyuUserpic::ShouldOverrideShape(peerShape);
 
-	if (broadcast) {
+	if (ayuOverride) {
+		AyuUserpic::ApplyFrameRounding(
+			request,
+			_roundingCorners,
+			_ellipseMask,
+			size);
+	} else if (broadcast) {
 		if (_monoforumMask.isNull()) {
 			_monoforumMask = Ui::MonoforumShapeMask(request.resize);
 		}
@@ -79,7 +97,7 @@ QImage VideoUserpicPlayer::frame(QSize size, not_null<PeerData*> peer) {
 	}
 
 	auto result = _streamed->frame(request);
-	if (broadcast) {
+	if (!ayuOverride && broadcast) {
 		constexpr auto kFormat = QImage::Format_ARGB32_Premultiplied;
 		if (result.format() != kFormat) {
 			result = std::move(result).convertToFormat(kFormat);
@@ -91,7 +109,9 @@ QImage VideoUserpicPlayer::frame(QSize size, not_null<PeerData*> peer) {
 			_monoforumMask);
 		q.end();
 	}
-	_streamed->markFrameShown();
+	if (!paused) {
+		_streamed->markFrameShown();
+	}
 	return result;
 }
 

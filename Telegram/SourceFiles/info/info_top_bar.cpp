@@ -138,6 +138,7 @@ void TopBar::enableBackButton() {
 		st::infoTopBarScale);
 	_back->setDuration(st::infoTopBarDuration);
 	_back->toggle(!selectionMode(), anim::type::instant);
+	_back->entity()->setAccessibleName(tr::lng_go_back(tr::now));
 	_back->entity()->clicks(
 	) | rpl::to_empty
 	| rpl::start_to_stream(_backClicks, _back->lifetime());
@@ -244,6 +245,7 @@ void TopBar::createSearchView(
 	});
 
 	_searchField = field;
+	field->customUpDown(true);
 	auto fieldWrap = Ui::CreateChild<Ui::FadeWrap<Ui::InputField>>(
 		wrap,
 		object_ptr<Ui::InputField>::fromRaw(field),
@@ -269,6 +271,7 @@ void TopBar::createSearchView(
 
 	auto button = base::make_unique_q<Ui::IconButton>(this, _st.search);
 	auto search = button.get();
+	search->setAccessibleName(tr::lng_dlg_filter(tr::now));
 	search->addClickHandler([=] { showSearch(); });
 	auto searchWrap = pushButton(std::move(button));
 	registerToggleControlCallback(searchWrap, [=] {
@@ -280,9 +283,20 @@ void TopBar::createSearchView(
 	auto cancel = Ui::CreateChild<Ui::CrossButton>(
 		wrap,
 		_st.searchRow.fieldCancel);
+	cancel->setAccessibleName(tr::lng_sr_cancel_search(tr::now));
 	registerToggleControlCallback(cancel, [=] {
 		return !selectionMode() && searchMode();
 	});
+
+	const auto updateCancelName = [=] {
+		const auto hasText = !field->getLastText().isEmpty();
+		cancel->setAccessibleName(hasText
+			? tr::lng_sr_clear_search(tr::now)
+			: tr::lng_sr_cancel_search(tr::now));
+	};
+	field->changes(
+	) | rpl::on_next(updateCancelName, cancel->lifetime());
+	updateCancelName();
 
 	cancel->addClickHandler([=] {
 		if (!field->getLastText().isEmpty()) {
@@ -384,10 +398,17 @@ void TopBar::updateDefaultControlsGeometry(int newWidth) {
 		const auto y = _subtitle
 			? _st.titleWithSubtitlePosition.y()
 			: _st.titlePosition.y();
+		const auto available = std::max(newWidth - right - x, 0);
+		_title->entity()->resizeToWidth(available);
 		_title->moveToLeft(x, y, newWidth);
 		if (_subtitle) {
+			const auto subtitleX = _back
+				? _st.back.width
+				: _st.subtitlePosition.x();
+			_subtitle->entity()->resizeToWidth(
+				std::max(newWidth - right - subtitleX, 0));
 			_subtitle->moveToLeft(
-				_back ? _st.back.width : _st.subtitlePosition.x(),
+				subtitleX,
 				_st.subtitlePosition.y(),
 				newWidth);
 		}
@@ -506,7 +527,7 @@ void TopBar::updateControlsVisibility(anim::type animated) {
 void TopBar::setStories(rpl::producer<Dialogs::Stories::Content> content) {
 	// AyuGram disableStories
 	const auto &settings = AyuSettings::getInstance();
-	if (settings.disableStories) {
+	if (settings.disableStories()) {
 		return;
 	}
 	
@@ -647,6 +668,12 @@ void TopBar::updateSelectionState() {
 		(_allStoriesInProfile
 			? &_st.storiesArchive.iconOver
 			: &_st.storiesSave.iconOver));
+	_toggleStoryInProfile->entity()->setAccessibleName(_allStoriesInProfile
+		? tr::lng_mediaview_archive_story(tr::now)
+		: tr::lng_mediaview_save_to_profile(tr::now));
+	_toggleStoryPin->entity()->setAccessibleName(_canUnpinStories
+		? tr::lng_context_unpin_from_top(tr::now)
+		: tr::lng_context_pin_to_top(tr::now));
 	_toggleStoryPin->toggle(_canToggleStoryPin, anim::type::instant);
 	_toggleStoryPin->entity()->setIconOverride(
 		_canUnpinStories ? &_st.storiesUnpin.icon : nullptr,
@@ -673,6 +700,8 @@ void TopBar::createSelectionControls() {
 		object_ptr<Ui::IconButton>(this, _st.mediaCancel),
 		st::infoTopBarScale));
 	_cancelSelection->setDuration(st::infoTopBarDuration);
+	_cancelSelection->entity()->setAccessibleName(
+		tr::lng_context_clear_selection(tr::now));
 	_cancelSelection->entity()->clicks(
 	) | rpl::map_to(
 		SelectionAction::Clear
@@ -703,6 +732,8 @@ void TopBar::createSelectionControls() {
 		_forward.data(),
 		[this] { return selectionMode() && _canForward; });
 	_forward->setDuration(st::infoTopBarDuration);
+	_forward->entity()->setAccessibleName(
+		tr::lng_context_forward_selected(tr::now));
 	_forward->entity()->clicks(
 	) | rpl::map_to(
 		SelectionAction::Forward
@@ -719,6 +750,8 @@ void TopBar::createSelectionControls() {
 		_delete.data(),
 		[this] { return selectionMode() && _canDelete; });
 	_delete->setDuration(st::infoTopBarDuration);
+	_delete->entity()->setAccessibleName(
+		tr::lng_context_delete_selected(tr::now));
 	_delete->entity()->clicks(
 	) | rpl::map_to(
 		SelectionAction::Delete
@@ -738,6 +771,9 @@ void TopBar::createSelectionControls() {
 		_toggleStoryInProfile.data(),
 		[this] { return selectionMode() && _canToggleStoryPin; });
 	_toggleStoryInProfile->setDuration(st::infoTopBarDuration);
+	_toggleStoryInProfile->entity()->setAccessibleName(_allStoriesInProfile
+		? tr::lng_mediaview_archive_story(tr::now)
+		: tr::lng_mediaview_save_to_profile(tr::now));
 	_toggleStoryInProfile->entity()->clicks(
 	) | rpl::map([=] {
 		return _allStoriesInProfile
@@ -764,6 +800,9 @@ void TopBar::createSelectionControls() {
 		_toggleStoryPin.data(),
 		[this] { return selectionMode() && _canToggleStoryPin; });
 	_toggleStoryPin->setDuration(st::infoTopBarDuration);
+	_toggleStoryPin->entity()->setAccessibleName(_canUnpinStories
+		? tr::lng_context_unpin_from_top(tr::now)
+		: tr::lng_context_pin_to_top(tr::now));
 	_toggleStoryPin->entity()->clicks(
 	) | rpl::map_to(
 		SelectionAction::ToggleStoryPin

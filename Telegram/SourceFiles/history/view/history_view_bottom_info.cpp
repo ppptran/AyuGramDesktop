@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/chat/message_bubble.h"
 #include "ui/chat/chat_style.h"
 #include "ui/effects/reaction_fly_animation.h"
+#include "ui/text/custom_emoji_helper.h"
 #include "ui/text/format_values.h"
 #include "ui/text/text_options.h"
 #include "ui/text/text_utilities.h"
@@ -17,6 +18,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/ui_integration.h"
 #include "lang/lang_keys.h"
 #include "history/history_item_components.h"
+#include "history/history_item_helpers.h"
 #include "history/history_item.h"
 #include "history/history.h"
 #include "history/view/media/history_view_media.h"
@@ -33,13 +35,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/window_session_controller.h"
 #include "styles/style_chat.h"
 #include "styles/style_credits.h"
-#include "styles/style_dialogs.h"
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
 #include "ayu/features/message_shot/message_shot.h"
 #include "ayu/utils/telegram_helpers.h"
-#include "core/ui_integration.h"
 #include "styles/style_ayu_icons.h"
 
 
@@ -74,6 +74,20 @@ namespace {
 		}
 	}
 	return map.back().text;
+}
+
+[[nodiscard]] QString FormatEditedDate(QDateTime sent, QDateTime edited) {
+	const auto today = QDateTime::currentDateTime().date();
+	const auto time = QLocale().toString(edited.time(), QLocale::ShortFormat);
+	if (sent.date() == today && edited.date() == today) {
+		return tr::lng_edited_at(tr::now, lt_time, time);
+	}
+	return tr::lng_edited_on(
+		tr::now,
+		lt_date,
+		langDayOfMonthShort(edited.date()),
+		lt_time,
+		time);
 }
 
 } // namespace
@@ -149,7 +163,8 @@ bool BottomInfo::isWide() const {
 		|| !_data.author.isEmpty()
 		|| !_views.isEmpty()
 		|| !_replies.isEmpty()
-		|| _effect;
+		|| _effect
+		|| _data.tonStake;
 }
 
 TextState BottomInfo::textState(
@@ -294,6 +309,29 @@ void BottomInfo::paint(
 		authorEditedWidth,
 		outerWidth);
 
+	if (_data.flags & Data::Flag::Silent) {
+		const auto &icon = inverted
+			? st->historySilentInvertedIcon()
+			: stm->historySilentIcon;
+		right -= st::historySilentWidth;
+		icon.paint(
+			p,
+			right,
+			firstLineBottom + st::historySilentTop,
+			outerWidth);
+	}
+	if (_data.flags & Data::Flag::Ephemeral) {
+		const auto &icon = inverted
+			? st->historyEphemeralInvertedIcon()
+			: stm->historyEphemeralIcon;
+		right -= st::historyEphemeralStateWidth;
+		icon.paint(
+			p,
+			right,
+			firstLineBottom + st::historyEphemeralStateTop,
+			outerWidth);
+	}
+
 	if (_data.flags & Data::Flag::Pinned) {
 		const auto &icon = inverted
 			? st->historyPinInvertedIcon()
@@ -406,7 +444,7 @@ void BottomInfo::paintEffect(
 		x += width + add;
 		widthLeft -= width + add;
 	}
-	if (!animations.empty()) {
+	if (!animations.empty() && context.reactionInfo) {
 		const auto now = context.now;
 		context.reactionInfo->effectPaint = [
 			now,
@@ -453,21 +491,31 @@ void BottomInfo::layout() {
 
 void BottomInfo::layoutDateText() {
 	const auto &settings = AyuSettings::getInstance();
+	const auto updated = (_data.flags & Data::Flag::Updated);
+	const auto editedPrimary = !updated
+		&& (_data.flags & Data::Flag::EditedPrimary)
+		&& !(_data.flags & Data::Flag::ForwardedDate);
 
-	if (!settings.replaceBottomInfoWithIcons) {
+	if (!settings.replaceBottomInfoWithIcons()) {
 		const auto deleted = (_data.flags & Data::Flag::AyuDeleted)
-			? (settings.deletedMark + ' ')
+			? (settings.deletedMark() + ' ')
 			: QString();
-		const auto edited = (_data.flags & Data::Flag::Edited)
-			? (settings.editedMark + ' ')
+		const auto edited = editedPrimary
+			? QString()
+			: updated
+			? (tr::lng_ephemeral_updated(tr::now) + ' ')
+			: (_data.flags & Data::Flag::Edited)
+			? (settings.editedMark() + ' ')
 			: (_data.flags & Data::Flag::EstimateDate)
 			? (tr::lng_approximate(tr::now) + ' ')
 			: _data.scheduleRepeatPeriod
 			? (SchedulePeriodText(_data.scheduleRepeatPeriod) + ' ')
 			: QString();
-		const auto author = _data.author;
+		const auto author = settings.filterZalgo() ? filterZalgo(_data.author) : _data.author;
 		const auto prefix = !author.isEmpty() ? u", "_q : QString();
-		const auto date = edited + ((_data.flags & Data::Flag::ForwardedDate)
+		const auto date = editedPrimary
+			? FormatEditedDate(_data.date, _data.editedDate)
+			: edited + ((_data.flags & Data::Flag::ForwardedDate)
 			? Ui::FormatDateTimeSavedFrom(_data.date)
 			: formatMessageTime(_data.date.time()));
 		const auto afterAuthor = prefix + date;
@@ -486,41 +534,77 @@ void BottomInfo::layoutDateText() {
 			: name.isEmpty()
 			? (deleted + date)
 			: (deleted + name + afterAuthor);
+		auto helper = Ui::Text::CustomEmojiHelper(
+			Core::TextContext({ .session = &_reactionsOwner->session() }));
 		auto marked = TextWithEntities();
 		if (const auto count = _data.stars) {
 			marked.append(
 				Ui::Text::IconEmoji(&st::starIconEmojiSmall)
 			).append(Lang::FormatCountToShort(count).string).append(u", "_q);
 		}
+		if (const auto stake = _data.tonStake) {
+			marked.append(
+				QString::number(stake / 1e9)
+			).append(helper.image({
+				.image = Ui::Emoji::SinglePixmap(
+					Ui::Emoji::Find(QString::fromUtf8("\xf0\x9f\x92\x8e")),
+					Ui::Emoji::GetSizeNormal()).toImage().scaledToHeight(
+						st::stakeIconEmojiSize * style::DevicePixelRatio(),
+						Qt::SmoothTransformation),
+				.margin = QMargins(0, st::stakeIconEmojiTop, 0, 0),
+				.textColor = false,
+			})).append("  ");
+		}
+		if (_data.flags & Data::Flag::AyuBurnt) {
+			marked.append(Ui::Text::IconEmoji(&st::burntIcon));
+			marked.append(' ');
+		}
 		marked.append(full);
 		_authorEditedDate.setMarkedText(
 			st::msgDateTextStyle,
 			marked,
 			Ui::NameTextOptions(),
-			Core::TextContext({ .session = &_reactionsOwner->session() }));
+			helper.context());
 	} else {
+		const auto editedIcon = !updated && !editedPrimary
+			&& (_data.flags & Data::Flag::Edited);
+
+		TextWithEntities edited;
+		if (updated) {
+			edited.append(tr::lng_ephemeral_updated(tr::now)).append(' ');
+		} else if (editedIcon) {
+			edited = Ui::Text::IconEmoji(&st::editedIcon);
+			edited.append(' ');
+		} else if (!editedPrimary && (_data.flags & Data::Flag::EstimateDate)) {
+			edited = TextWithEntities{ tr::lng_approximate(tr::now) + ' ' };
+		} else if (!editedPrimary && _data.scheduleRepeatPeriod) {
+			edited = TextWithEntities{ SchedulePeriodText(_data.scheduleRepeatPeriod) + ' ' };
+		}
+
+		TextWithEntities burnt;
+		if (_data.flags & Data::Flag::AyuBurnt) {
+			burnt = Ui::Text::IconEmoji(&st::burntIcon);
+			if (!(_data.flags & Data::Flag::AyuDeleted) && edited.empty()) {
+				burnt.append(' ');
+			}
+		}
+
 		TextWithEntities deleted;
 		if (_data.flags & Data::Flag::AyuDeleted) {
 			deleted = Ui::Text::IconEmoji(&st::deletedIcon);
-			if (!(_data.flags & Data::Flag::Edited)) {
+			if (edited.empty()) {
 				deleted.append(' ');
 			}
 		}
 
-		TextWithEntities edited;
-		if (_data.flags & Data::Flag::Edited) {
-			edited = Ui::Text::IconEmoji(&st::editedIcon);
-			edited.append(' ');
-		} else if (_data.flags & Data::Flag::EstimateDate) {
-			edited = TextWithEntities{ tr::lng_approximate(tr::now) + ' ' };
-		} else if (_data.scheduleRepeatPeriod) {
-			edited = TextWithEntities{ SchedulePeriodText(_data.scheduleRepeatPeriod) + ' ' };
-		}
+		const auto author = settings.filterZalgo() ? filterZalgo(_data.author) : _data.author;
+		const auto prefix = !author.isEmpty()
+			? (editedIcon ? u" "_q : u", "_q)
+			: QString();
 
-		const auto author = _data.author;
-		const auto prefix = !author.isEmpty() ? (_data.flags & Data::Flag::Edited ? u" "_q : u", "_q) : QString();
-
-		const auto dateStr = (_data.flags & Data::Flag::ForwardedDate)
+		const auto dateStr = editedPrimary
+			? FormatEditedDate(_data.date, _data.editedDate)
+			: (_data.flags & Data::Flag::ForwardedDate)
 			? Ui::FormatDateTimeSavedFrom(_data.date)
 			: formatMessageTime(_data.date.time());
 
@@ -542,32 +626,41 @@ void BottomInfo::layoutDateText() {
 		if (_data.flags & Data::Flag::Sponsored) {
 			// ...
 		} else if (_data.flags & Data::Flag::Imported) {
-			full.append(deleted).append(date).append(' ').append(tr::lng_imported(tr::now));
+			full.append(burnt).append(deleted).append(date).append(' ').append(tr::lng_imported(tr::now));
 		} else if (name.isEmpty()) {
-			full.append(deleted).append(date);
+			full.append(burnt).append(deleted).append(date);
 		} else {
-			full.append(deleted).append(name).append(afterAuthor);
+			full.append(burnt).append(deleted).append(name).append(afterAuthor);
 		}
 
+		auto helper = Ui::Text::CustomEmojiHelper(
+			Core::TextContext({ .session = &_reactionsOwner->session() }));
 		auto marked = TextWithEntities();
 		if (const auto count = _data.stars) {
 			marked.append(
 				Ui::Text::IconEmoji(&st::starIconEmojiSmall)
 			).append(Lang::FormatCountToShort(count).string).append(u", "_q);
 		}
+		if (const auto stake = _data.tonStake) {
+			marked.append(
+				QString::number(stake / 1e9)
+			).append(helper.image({
+				.image = Ui::Emoji::SinglePixmap(
+					Ui::Emoji::Find(QString::fromUtf8("\xf0\x9f\x92\x8e")),
+					Ui::Emoji::GetSizeNormal()).toImage().scaledToHeight(
+						st::stakeIconEmojiSize * style::DevicePixelRatio(),
+						Qt::SmoothTransformation),
+				.margin = QMargins(0, st::stakeIconEmojiTop, 0, 0),
+				.textColor = false,
+			})).append("  ");
+		}
 		marked.append(full);
-
-		const auto context = Core::TextContext({
-			.session = &_reactionsOwner->session(),
-			.repaint = [] {},
-			.customEmojiLoopLimit = 0,
-		});
 
 		_authorEditedDate.setMarkedText(
 			st::msgDateTextStyle,
 			marked,
 			Ui::NameTextOptions(),
-			context);
+			helper.context());
 	}
 }
 
@@ -626,6 +719,12 @@ QSize BottomInfo::countOptimalSize() {
 	}
 	if (_data.flags & Data::Flag::Pinned) {
 		width += st::historyPinWidth;
+	}
+	if (_data.flags & Data::Flag::Silent) {
+		width += st::historySilentWidth;
+	}
+	if (_data.flags & Data::Flag::Ephemeral) {
+		width += st::historyEphemeralStateWidth;
 	}
 	_effectMaxWidth = countEffectMaxWidth();
 	width += _effectMaxWidth;
@@ -703,8 +802,15 @@ BottomInfo::Data BottomInfoDataFromMessage(not_null<Message*> message) {
 			}
 		}
 	}
-	if (message->displayedEditDate()) {
+	if (const auto editedDate = message->displayedEditDate()) {
 		result.flags |= Flag::Edited;
+		if (item->history()->session().messagePrimaryEditedDate()) {
+			result.flags |= Flag::EditedPrimary;
+			result.editedDate = base::unixtime::parse(editedDate);
+		}
+	}
+	if (IsAnchoredEphemeral(item)) {
+		result.flags |= Flag::Updated;
 	}
 	if (const auto views = item->Get<HistoryMessageViews>()) {
 		if (views->views.count >= 0) {
@@ -720,15 +826,26 @@ BottomInfo::Data BottomInfoDataFromMessage(not_null<Message*> message) {
 	if (item->isSending() || item->hasFailed()) {
 		result.flags |= Flag::Sending;
 	}
+	if (item->isEphemeral()
+		&& !message->hasBubble()
+		&& (!message->media()
+			|| !message->media()->drawsOwnEphemeralBadge())) {
+		result.flags |= Flag::Ephemeral;
+	}
 	if (!item->history()->peer->isUser()) {
-		const auto media = message->media();
 		const auto mine = PaidInformation{
 			.messages = 1,
 			.stars = item->starsPaid(),
 		};
+		const auto media = message->media();
 		auto info = media ? media->paidInformation().value_or(mine) : mine;
 		if (const auto total = info.stars) {
 			result.stars = total;
+		}
+	}
+	if (const auto media = item->media()) {
+		if (const auto outcome = media->diceGameOutcome()) {
+			result.tonStake = outcome.stakeNanoTon;
 		}
 	}
 	const auto forwarded = item->Get<HistoryMessageForwarded>();
@@ -740,9 +857,15 @@ BottomInfo::Data BottomInfoDataFromMessage(not_null<Message*> message) {
 	}
 	if (item->isScheduled()) {
 		result.scheduleRepeatPeriod = item->scheduleRepeatPeriod();
+		if (item->isSilent()) {
+			result.flags |= Flag::Silent;
+		}
 	}
 	if (item->isDeleted()) {
 		result.flags |= Flag::AyuDeleted;
+	}
+	if (item->isBurnt()) {
+		result.flags |= Flag::AyuBurnt;
 	}
 	if (!forwarded) {
 		return result;

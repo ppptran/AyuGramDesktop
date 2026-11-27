@@ -46,16 +46,24 @@ public:
 		Type type,
 		const QMap<QString, QString> &fields);
 
+	[[nodiscard]] static ProxyData ProxyFromLink(const QString &link);
+
 	static object_ptr<Ui::BoxContent> CreateOwningBox(
-		not_null<Main::Account*> account);
-	object_ptr<Ui::BoxContent> create();
+		not_null<Main::Account*> account,
+		const QString &highlightId = QString());
+	static void Show(
+		not_null<Window::SessionController*> controller,
+		const QString &highlightId = QString());
+	object_ptr<Ui::BoxContent> create(const QString &highlightId = QString());
 
 	enum class ItemState {
 		Connecting,
 		Online,
 		Checking,
+		NotTested,
 		Available,
-		Unavailable
+		Unavailable,
+		WaitingForBrowser,
 	};
 	struct ItemView {
 		int id = 0;
@@ -67,6 +75,8 @@ public:
 		bool deleted = false;
 		bool supportsShare = false;
 		bool supportsCalls = false;
+		bool web = false;
+		bool canOpenBrowser = false;
 		ItemState state = ItemState::Checking;
 
 	};
@@ -77,10 +87,13 @@ public:
 	void shareItem(int id, bool qr);
 	void shareItems();
 	void applyItem(int id);
+	void openBrowser(int id);
 	object_ptr<Ui::BoxContent> editItemBox(int id);
 	object_ptr<Ui::BoxContent> addNewItemBox();
 	bool setProxySettings(ProxyData::Settings value);
 	void setProxyForCalls(bool enabled);
+	void setProxyRotationEnabled(bool enabled);
+	void setProxyRotationTimeout(int value);
 	void setTryIPv6(bool enabled);
 	rpl::producer<ProxyData::Settings> proxySettingsValue() const;
 
@@ -113,7 +126,6 @@ private:
 	void share(const ProxyData &proxy, bool qr = false);
 	void saveDelayed();
 	void refreshChecker(Item &item);
-	void setupChecker(int id, const Checker &checker);
 
 	void replaceItemWith(
 		std::vector<Item>::iterator which,

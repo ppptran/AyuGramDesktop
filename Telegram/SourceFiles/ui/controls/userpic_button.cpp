@@ -8,6 +8,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/controls/userpic_button.h"
 
 #include "apiwrap.h"
+#include "api/api_peer_photo.h"
+#include "ui/effects/upload_progress_overlay.h"
 #include "api/api_user_privacy.h"
 #include "base/call_delayed.h"
 #include "boxes/edit_privacy_box.h"
@@ -30,15 +32,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/text/text_utilities.h"
 #include "ui/widgets/menu/menu_action.h"
 #include "ui/painter.h"
+#include "ui/rect.h"
 #include "ui/ui_utility.h"
 #include "editor/photo_editor_common.h"
 #include "editor/photo_editor_layer_widget.h"
+#include "editor/video/video_editor_layer.h"
 #include "info/userpic/info_userpic_emoji_builder_common.h"
 #include "info/userpic/info_userpic_emoji_builder_menu_item.h"
 #include "media/streaming/media_streaming_instance.h"
 #include "media/streaming/media_streaming_player.h"
 #include "media/streaming/media_streaming_document.h"
-#include "settings/settings_calls.h" // Calls::AddCameraSubsection.
+#include "settings/sections/settings_calls.h" // AddCameraSubsection.
 #include "settings/settings_privacy_controllers.h"
 #include "webrtc/webrtc_environment.h"
 #include "webrtc/webrtc_video_track.h"
@@ -49,13 +53,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 #include "apiwrap.h"
 #include "api/api_peer_photo.h"
-#include "styles/style_boxes.h"
 #include "styles/style_chat.h"
 #include "styles/style_menu_icons.h"
-#include "styles/style_premium.h"
+#include "styles/style_userpic_button.h"
 
 #include <QtGui/QClipboard>
 #include <QtGui/QGuiApplication>
+
+// AyuGram includes
+#include "ayu/ui/ayu_userpic.h"
+
 
 namespace Ui {
 namespace {
@@ -74,7 +81,7 @@ void CameraBox(
 		Fn<void(QImage &&image)> &&doneCallback) {
 	using namespace Webrtc;
 
-	const auto track = Settings::Calls::AddCameraSubsection(
+	const auto track = Settings::AddCameraSubsection(
 		box->uiShow(),
 		box->verticalLayout(),
 		false);
@@ -96,7 +103,7 @@ void CameraBox(
 			done(std::move(image));
 		};
 		const auto useForumShape = forceForumShape
-			|| (peer && peer->isForum());
+			|| (peer && peer->isForum() && !peer->isBot());
 		PrepareProfilePhoto(
 			box,
 			controller,
@@ -144,13 +151,22 @@ void SetupSubButtonBackground(
 		auto hq = PainterHighQualityEnabler(p);
 		p.setBrush(st::boxBg);
 		p.setPen(Qt::NoPen);
-		p.drawEllipse(background->rect());
+		AyuUserpic::PaintShape(p, QRectF(background->rect()));
 	}, background->lifetime());
 
 	upload->positionValue(
 	) | rpl::on_next([=](QPoint position) {
 		background->move(position - QPoint(border, border));
 	}, background->lifetime());
+}
+
+[[nodiscard]] QBrush CreateDefaultGradientBrush(int size) {
+	auto gradient = QLinearGradient(0, 0, 0, size);
+	gradient.setStops({
+		{ 0.0, st::historyPeer4UserpicBg->c },
+		{ 1.0, st::historyPeer4UserpicBg2->c },
+	});
+	return QBrush(std::move(gradient));
 }
 
 } // namespace
@@ -227,12 +243,24 @@ void UserpicButton::prepare() {
 		prepareUserpicPixmap();
 	}
 	setClickHandlerByRole();
+
+	if (_role == Role::OpenPhoto) {
+		setAccessibleName(tr::lng_mediaview_profile_photo(tr::now));
+	} else if (_role == Role::ChangePhoto || _role == Role::ChoosePhoto) {
+		setAccessibleName(tr::lng_profile_set_photo_for(tr::now));
+	}
+}
+
+void UserpicButton::setVideoAllowed(bool allowed) {
+	_videoAllowed = allowed;
 }
 
 void UserpicButton::showCustomOnChosen() {
 	chosenImages(
 	) | rpl::on_next([=](ChosenImage &&chosen) {
 		showCustom(std::move(chosen.image));
+		// After showCustom, which clears any previously picked clip.
+		_resultVideo = std::move(chosen.video);
 	}, lifetime());
 }
 
@@ -279,6 +307,10 @@ void UserpicButton::setClickHandlerByRole() {
 }
 
 void UserpicButton::choosePhotoLocally() {
+	if (_uploadOverlay && _uploadOverlay->uploading()) {
+		_peer->session().api().peerPhoto().cancelUpload(_peer);
+		return;
+	}
 	if (!_window) {
 		return;
 	} else if (const auto controller = _window->sessionController()) {
@@ -289,6 +321,13 @@ void UserpicButton::choosePhotoLocally() {
 	const auto callback = [=](ChosenType type) {
 		return [=](QImage &&image) {
 			_chosenImages.fire({ std::move(image), type });
+		};
+	};
+	const auto mediaCallback = [=](ChosenType type) {
+		return [=](Editor::ProfileMedia &&media) {
+			auto chosen = ChosenImage{ std::move(media.image), type };
+			chosen.video = std::move(media.video);
+			_chosenImages.fire(std::move(chosen));
 		};
 	};
 	const auto editorData = [=](ChosenType type) {
@@ -316,21 +355,33 @@ void UserpicButton::choosePhotoLocally() {
 			.confirm = ((type == ChosenType::Suggest)
 				? tr::lng_profile_suggest_button(tr::now)
 				: tr::lng_profile_set_photo_button(tr::now)),
+			.confirmVideo = ((type == ChosenType::Suggest)
+				? tr::lng_profile_suggest_button(tr::now)
+				: tr::lng_profile_video_confirm_button(tr::now)),
 			.cropType = (useForumShape()
 				? Editor::EditorData::CropType::RoundedRect
 				: Editor::EditorData::CropType::Ellipse),
 			.keepAspectRatio = true,
+			.forOtherUser = (user && !user->isSelf()),
 		};
 	};
 	const auto chooseFile = [=](ChosenType type) {
 		base::call_delayed(
 			_st.changeButton.ripple.hideDuration,
 			crl::guard(this, [=] {
-				PrepareProfilePhotoFromFile(
-					this,
-					_window,
-					editorData(type),
-					callback(type));
+				if (_videoAllowed) {
+					Editor::PrepareProfileMediaFromFile(
+						this,
+						_window,
+						editorData(type),
+						mediaCallback(type));
+				} else {
+					PrepareProfilePhotoFromFile(
+						this,
+						_window,
+						editorData(type),
+						callback(type));
+				}
 			}));
 	};
 	const auto user = _peer ? _peer->asUser() : nullptr;
@@ -351,7 +402,7 @@ void UserpicButton::choosePhotoLocally() {
 				? Api::PeerPhoto::EmojiListType::Profile
 				: Api::PeerPhoto::EmojiListType::Group),
 			done,
-			_peer ? _peer->isForum() : false);
+			useForumShape());
 	};
 	const auto addFromClipboard = [=](ChosenType type, tr::phrase<> text) {
 		if (const auto data = QGuiApplication::clipboard()->mimeData()) {
@@ -399,7 +450,11 @@ void UserpicButton::choosePhotoLocally() {
 	} else {
 		const auto hasCamera = IsCameraAvailable();
 		if (hasCamera || _controller) {
-			_menu->addAction(tr::lng_attach_file(tr::now), [=] {
+			// Say what can actually be picked, which depends on the caller.
+			const auto choose = _videoAllowed
+				? tr::lng_attach_photo_or_video(tr::now)
+				: tr::lng_attach_file(tr::now);
+			_menu->addAction(choose, [=] {
 				chooseFile(ChosenType::Set);
 			}, &st::menuIconPhoto);
 			if (hasCamera) {
@@ -440,13 +495,16 @@ void UserpicButton::choosePhotoLocally() {
 			}, &st::menuIconProfile);
 		}
 	}
-	_menu->popup(QCursor::pos());
+	const auto position = rect().contains(mapFromGlobal(QCursor::pos()))
+		? QCursor::pos()
+		: mapToGlobal(rect().center());
+	_menu->popup(position);
 }
 
 auto UserpicButton::makeResetToOriginalAction()
 -> base::unique_qptr<Menu::ItemBase> {
 	auto item = base::make_unique_q<Menu::Action>(
-		_menu.get(),
+		_menu->menu(),
 		_menu->st().menu,
 		Menu::CreateAction(
 			_menu.get(),
@@ -472,10 +530,19 @@ auto UserpicButton::makeResetToOriginalAction()
 	return item;
 }
 
+PopupMenu *UserpicButton::showChangePhotoMenu() {
+	choosePhotoLocally();
+	return _menu.get();
+}
+
 void UserpicButton::openPeerPhoto() {
 	Expects(_peer != nullptr);
 	Expects(_controller != nullptr);
 
+	if (_uploadOverlay && _uploadOverlay->uploading()) {
+		_peer->session().api().peerPhoto().cancelUpload(_peer);
+		return;
+	}
 	if (_changeOverlayEnabled && _cursorInChangeOverlay) {
 		choosePhotoLocally();
 		return;
@@ -583,26 +650,23 @@ void UserpicButton::paintEvent(QPaintEvent *e) {
 		paintUserpicFrame(p, photoPosition);
 	}
 
-	const auto fillTranslatedShape = [&](const style::color &color) {
+	const auto fillTranslatedShape = [&](QBrush brush) {
 		p.translate(photoLeft, photoTop);
-		fillShape(p, color);
+		fillShape(p, std::move(brush));
 		p.translate(-photoLeft, -photoTop);
 	};
 
-	if (_role == Role::ChangePhoto || _role == Role::ChoosePhoto) {
+	const auto uploadShown = _uploadOverlay
+		&& _uploadOverlay->shown();
+	if (!uploadShown
+		&& (_role == Role::ChangePhoto || _role == Role::ChoosePhoto)) {
 		auto over = isOver() || isDown();
 		if (over) {
 			fillTranslatedShape(_userpicHasImage
-				? st::msgDateImgBg
-				: _st.changeButton.textBgOver);
+				? st::msgDateImgBg->b
+				: st::shadowFg->b);
 		}
-		paintRipple(
-			p,
-			photoLeft,
-			photoTop,
-			(_userpicHasImage
-				? &st::shadowFg->c
-				: &_st.changeButton.ripple.color->c));
+		paintRipple(p, photoLeft, photoTop, &st::shadowFg->c);
 		if (over || !_userpicHasImage) {
 			auto iconLeft = (_st.changeIconPosition.x() < 0)
 				? (_st.photoSize - _st.changeIcon.width()) / 2
@@ -616,7 +680,7 @@ void UserpicButton::paintEvent(QPaintEvent *e) {
 				photoTop + iconTop,
 				width());
 		}
-	} else if (_changeOverlayEnabled) {
+	} else if (!uploadShown && _changeOverlayEnabled) {
 		auto current = _changeOverlayShown.value(
 			(isOver() || isDown()) ? 1. : 0.);
 		auto barHeight = anim::interpolate(
@@ -648,6 +712,18 @@ void UserpicButton::paintEvent(QPaintEvent *e) {
 			}
 		}
 	}
+	if (uploadShown) {
+		_uploadOverlay->paint(p, QRect(photoPosition, Size(_st.photoSize)), {
+			.lineWidth = _st.uploadProgressLine,
+			.margin = _st.uploadProgressMargin,
+			.progressFg = st::historyFileThumbRadialFg,
+			.overlayFg = st::songCoverOverlayFg,
+			.cancelIcon = &st::userpicUploadCancel,
+			.roundRadius = useForumShape()
+				? (_st.photoSize * ForumUserpicRadiusMultiplier())
+				: 0.,
+		});
+	}
 }
 
 void UserpicButton::paintUserpicFrame(Painter &p, QPoint photoPosition) {
@@ -663,7 +739,14 @@ void UserpicButton::paintUserpicFrame(Painter &p, QPoint photoPosition) {
 		auto size = QSize{ _st.photoSize, _st.photoSize };
 		const auto ratio = style::DevicePixelRatio();
 		request.outer = request.resize = size * ratio;
-		if (_shape == PeerUserpicShape::Monoforum) {
+		const auto ayuOverride = AyuUserpic::ShouldOverrideShape(_shape);
+		if (ayuOverride) {
+			AyuUserpic::ApplyFrameRounding(
+				request,
+				_roundingCorners,
+				_ellipseMask,
+				size);
+		} else if (_shape == PeerUserpicShape::Monoforum) {
 		} else if (useForumShape()) {
 			const auto radius = int(_st.photoSize
 				* Ui::ForumUserpicRadiusMultiplier());
@@ -714,9 +797,12 @@ QPoint UserpicButton::countPhotoPosition() const {
 }
 
 QImage UserpicButton::prepareRippleMask() const {
-	return Ui::RippleAnimation::EllipseMask(QSize(
-		_st.photoSize,
-		_st.photoSize));
+	const auto size = QSize(_st.photoSize, _st.photoSize);
+	return useForumShape()
+		? Ui::RippleAnimation::RoundRectMask(
+			size,
+			int(_st.photoSize * Ui::ForumUserpicRadiusMultiplier()))
+		: Ui::RippleAnimation::EllipseMask(size);
 }
 
 QPoint UserpicButton::prepareRippleStartPosition() const {
@@ -926,7 +1012,9 @@ void UserpicButton::processNewPeerPhoto() {
 
 bool UserpicButton::useForumShape() const {
 	return (_shape == PeerUserpicShape::Forum)
-		|| (_peer && _peer->isForum() && _shape == PeerUserpicShape::Auto);
+		|| (_peer
+			&& _shape == PeerUserpicShape::Auto
+			&& _peer->userpicShape() == PeerUserpicShape::Forum);
 }
 
 void UserpicButton::grabOldUserpic() {
@@ -1035,6 +1123,14 @@ void UserpicButton::onStateChanged(
 			startChangeOverlayAnimation();
 		}
 	}
+	if (_uploadOverlay && _uploadOverlay->uploading()) {
+		const auto over = isOver() || isDown();
+		const auto wasOver = (was & StateFlag::Over)
+			|| (was & StateFlag::Down);
+		if (over != wasOver) {
+			_uploadOverlay->setOver(over);
+		}
+	}
 }
 
 void UserpicButton::showCustom(QImage &&image) {
@@ -1053,7 +1149,11 @@ void UserpicButton::showCustom(QImage &&image) {
 			size * style::DevicePixelRatio(),
 			Qt::IgnoreAspectRatio,
 			Qt::SmoothTransformation);
-		_userpic = Ui::PixmapFromImage(useForumShape()
+		const auto ayuOverride = AyuUserpic::ShouldOverrideShape(_shape);
+		_userpic = Ui::PixmapFromImage(
+			ayuOverride
+			? Images::Round(std::move(small), ImageRoundRadius::AyuUserpic)
+			: useForumShape()
 			? Images::Round(
 				std::move(small),
 				Images::CornersMask(_st.photoSize
@@ -1061,12 +1161,14 @@ void UserpicButton::showCustom(QImage &&image) {
 			: Images::Circle(std::move(small)));
 	} else {
 		_userpic = CreateSquarePixmap(_st.photoSize, [&](Painter &p) {
-			fillShape(p, _st.changeButton.textBg);
+			fillShape(p, CreateDefaultGradientBrush(_st.photoSize));
 		});
 	}
 	_userpic.setDevicePixelRatio(style::DevicePixelRatio());
 	_userpicUniqueKey = {};
 	_result = std::move(image);
+	// A plain still replaces whatever clip was picked before it.
+	_resultVideo = nullptr;
 
 	startNewPhotoShowing();
 }
@@ -1084,6 +1186,7 @@ void UserpicButton::showSource(Source source) {
 	_source = source;
 
 	_result = QImage();
+	_resultVideo = nullptr;
 
 	processPeerPhoto();
 	setupPeerViewers();
@@ -1102,12 +1205,49 @@ rpl::producer<> UserpicButton::resetPersonalRequests() const {
 	return _resetPersonalRequests.events();
 }
 
-void UserpicButton::fillShape(QPainter &p, const style::color &color) const {
+void UserpicButton::showUploadProgress() {
+	if (_uploadOverlay && _uploadOverlay->uploading()) {
+		return;
+	}
+	Expects(_peer != nullptr);
+
+	_uploadOverlay = std::make_unique<UploadProgressOverlay>(
+		this,
+		[=] { update(); });
+	_uploadOverlay->start();
+
+	_peer->session().api().peerPhoto().subscribeToUpload(
+		_peer,
+		_uploadLifetime,
+		{
+			.progress = [=](float64 value) {
+				_uploadOverlay->setProgress(value);
+			},
+			.done = [=] {
+				_uploadOverlay->stop([=] {
+					_uploadLifetime.destroy();
+					_uploadOverlay = nullptr;
+				});
+			},
+			.failed = [=] {
+				_uploadOverlay->fail([=] {
+					_uploadLifetime.destroy();
+					_uploadOverlay = nullptr;
+					showSource(Source::PeerPhoto);
+				});
+			},
+		});
+}
+
+void UserpicButton::fillShape(QPainter &p, QBrush brush) const {
 	PainterHighQualityEnabler hq(p);
 	p.setPen(Qt::NoPen);
-	p.setBrush(color);
+	p.setBrush(brush);
 	const auto size = _st.photoSize;
-	if (useForumShape()) {
+	const auto ayuOverride = AyuUserpic::ShouldOverrideShape(_shape);
+	if (ayuOverride) {
+		AyuUserpic::PaintShape(p, 0, 0, size);
+	} else if (useForumShape()) {
 		const auto radius = size * Ui::ForumUserpicRadiusMultiplier();
 		p.drawRoundedRect(0, 0, size, size, radius, radius);
 	} else {
@@ -1143,12 +1283,19 @@ void UserpicButton::prepareUserpicPixmap() {
 						QSize(size, size) * ratio,
 						Qt::IgnoreAspectRatio,
 						Qt::SmoothTransformation);
-					image = useForumShape()
-						? Images::Round(
+					const auto ayuNP = AyuUserpic::ShouldOverrideShape(_shape);
+					if (ayuNP) {
+						image = Images::Round(
+							std::move(image),
+							ImageRoundRadius::AyuUserpic);
+					} else if (useForumShape()) {
+						image = Images::Round(
 							std::move(image),
 							Images::CornersMask(size
-								* Ui::ForumUserpicRadiusMultiplier()))
-						: Images::Circle(std::move(image));
+								* Ui::ForumUserpicRadiusMultiplier()));
+					} else {
+						image = Images::Circle(std::move(image));
+					}
 					image.setDevicePixelRatio(style::DevicePixelRatio());
 					p.drawImage(0, 0, image);
 				}
@@ -1172,7 +1319,7 @@ void UserpicButton::prepareUserpicPixmap() {
 				}
 			}
 		} else {
-			fillShape(p, _st.changeButton.textBg);
+			fillShape(p, CreateDefaultGradientBrush(_st.photoSize));
 		}
 	});
 	_userpicUniqueKey = _userpicHasImage

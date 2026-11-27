@@ -24,8 +24,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/wrap/vertical_layout.h"
 #include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
-#include "styles/style_chat_helpers.h"
-#include "styles/style_layers.h"
 #include "styles/style_settings.h"
 
 namespace Settings {
@@ -33,7 +31,7 @@ namespace {
 
 constexpr auto kShortcutLimit = 32;
 
-class QuickReplies : public BusinessSection<QuickReplies> {
+class QuickReplies : public Section<QuickReplies> {
 public:
 	QuickReplies(
 		QWidget *parent,
@@ -52,7 +50,7 @@ private:
 QuickReplies::QuickReplies(
 	QWidget *parent,
 	not_null<Window::SessionController*> controller)
-: BusinessSection(parent, controller) {
+: Section(parent, controller) {
 	setupContent(controller);
 }
 

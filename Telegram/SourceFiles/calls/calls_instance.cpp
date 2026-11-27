@@ -12,6 +12,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "calls/group/calls_choose_join_as.h"
 #include "calls/group/calls_group_call.h"
 #include "calls/group/calls_group_rtmp.h"
+#include "chat_helpers/compose/compose_show.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "mtproto/mtproto_dh_utils.h"
@@ -98,6 +99,9 @@ DhConfig Instance::Delegate::getDhConfig() const {
 
 void Instance::Delegate::callFinished(not_null<Call*> call) {
 	crl::on_main(call, [=] {
+		if (call->ratingInPanel()) {
+			return;
+		}
 		_instance->destroyCall(call);
 	});
 }
@@ -196,8 +200,11 @@ Instance::~Instance() {
 	}
 }
 
-void Instance::startOutgoingCall(not_null<UserData*> user, bool video) {
-	if (activateCurrentCall()) {
+void Instance::startOutgoingCall(
+		not_null<UserData*> user,
+		StartOutgoingCallArgs args) {
+	if (activateCurrentCall()
+		|| (!args.isConfirmed && activateUnconfirmedCall(user))) {
 		return;
 	}
 	if (user->callsStatus() == UserData::CallsStatus::Private) {
@@ -210,8 +217,12 @@ void Instance::startOutgoingCall(not_null<UserData*> user, bool video) {
 		return;
 	}
 	requestPermissionsOrFail(crl::guard(this, [=] {
-		createCall(user, Call::Type::Outgoing, video);
-	}), video);
+		if (activateCurrentCall()
+			|| (!args.isConfirmed && activateUnconfirmedCall(user))) {
+			return;
+		}
+		createCall(user, Call::Type::Outgoing, args);
+	}), args.video);
 }
 
 void Instance::startOrJoinGroupCall(
@@ -413,7 +424,7 @@ void Instance::destroyCall(not_null<Call*> call) {
 void Instance::createCall(
 		not_null<UserData*> user,
 		CallType type,
-		bool isVideo) {
+		StartOutgoingCallArgs args) {
 	struct Performer final {
 		explicit Performer(Fn<void(bool, bool, const Performer &)> callback)
 		: callback(std::move(callback)) {
@@ -455,7 +466,7 @@ void Instance::createCall(
 		}
 		_currentCallChanges.fire_copy(raw);
 	});
-	performer.callback(isVideo, false, performer);
+	performer.callback(args.video, args.isConfirmed, performer);
 }
 
 void Instance::destroyGroupCall(not_null<GroupCall*> call) {
@@ -702,7 +713,7 @@ void Instance::handleCallUpdate(
 			< base::unixtime::now()) {
 			LOG(("Ignoring too old call."));
 		} else {
-			createCall(user, Call::Type::Incoming, phoneCall.is_video());
+			createCall(user, Call::Type::Incoming, { phoneCall.is_video() });
 			_currentCall->handleUpdate(call);
 		}
 	} else if (!_currentCall
@@ -900,6 +911,16 @@ bool Instance::activateCurrentCall(const QString &joinHash) {
 	return false;
 }
 
+bool Instance::activateUnconfirmedCall(not_null<UserData*> user) {
+	if (_currentCall
+		&& _currentCall->user() == user
+		&& _currentCall->state() == Call::State::WaitingUserConfirmation) {
+		_currentCallPanel->showAndActivate();
+		return true;
+	}
+	return false;
+}
+
 bool Instance::minimizeCurrentActiveCall() {
 	if (inCall() && _currentCallPanel->isActive()) {
 		_currentCallPanel->minimize();
@@ -928,6 +949,15 @@ bool Instance::closeCurrentActiveCall() {
 		return true;
 	}
 	return false;
+}
+
+void Instance::hidePanelLayers() {
+	if (_currentCallPanel) {
+		_currentCallPanel->uiShow()->hideLayer();
+	}
+	if (_currentGroupCallPanel) {
+		_currentGroupCallPanel->uiShow()->hideLayer();
+	}
 }
 
 Call *Instance::currentCall() const {

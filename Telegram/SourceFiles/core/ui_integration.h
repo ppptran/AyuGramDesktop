@@ -45,11 +45,14 @@ public:
 	void unregisterLeaveSubscription(not_null<QWidget*> widget) override;
 
 	QString emojiCacheFolder() override;
+	QString fontsCacheFolder() override;
 	QString openglCheckFilePath() override;
 	QString angleBackendFilePath() override;
 
 	void textActionsUpdated() override;
 	void activationFromTopPanel() override;
+	void touchCounterIncrement() override;
+	int touchCounterNow() override;
 
 	bool screenIsLocked() override;
 
@@ -61,6 +64,7 @@ public:
 		const QVariant &context) override;
 	bool copyPreOnClick(const QVariant &context) override;
 	rpl::producer<> forcePopupMenuHideRequests() override;
+	void preparePopupMenu(not_null<QWidget*> widget) override;
 	const Ui::Emoji::One *defaultEmojiVariant(
 		const Ui::Emoji::One *emoji) override;
 
@@ -79,6 +83,7 @@ public:
 	QString phraseFormattingBlockquote() override;
 	QString phraseFormattingMonospace() override;
 	QString phraseFormattingSpoiler() override;
+	QString phraseFormattingDate() override;
 	QString phraseButtonOk() override;
 	QString phraseButtonClose() override;
 	QString phraseButtonCancel() override;
@@ -95,6 +100,9 @@ public:
 	QString phraseMinimize() override;
 	QString phraseMaximize() override;
 	QString phraseRestore() override;
+
+private:
+	int _touchCounter = 0;
 
 };
 

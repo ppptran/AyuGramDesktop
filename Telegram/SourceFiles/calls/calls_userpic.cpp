@@ -20,6 +20,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "apiwrap.h" // requestFullPeer.
 #include "styles/style_calls.h"
 
+// AyuGram includes
+#include "ayu/ui/ayu_userpic.h"
+#include "ui/image/image_prepare.h"
+
+
 namespace Calls {
 namespace {
 
@@ -100,12 +105,15 @@ void Userpic::paint() {
 		pen.setWidth(_muteStroke);
 		p.setPen(pen);
 		p.setBrush(st::callHangupBg);
+		const auto pos = AyuUserpic::OnlineBadgePosition(
+			size(),
+			_muteSize);
 		const auto rect = QRect(
-			_mutePosition.x() - _muteSize / 2,
-			_mutePosition.y() - _muteSize / 2,
+			int(std::round(pos.x())),
+			int(std::round(pos.y())),
 			_muteSize,
 			_muteSize);
-		p.drawEllipse(rect);
+		AyuUserpic::PaintShape(p, QRectF(rect));
 		st::callMutedPeerIcon.paintInCenter(p, rect);
 	}
 }
@@ -180,18 +188,21 @@ void Userpic::createCache(Image *image) {
 		auto width = image->width();
 		auto height = image->height();
 		if (width > height) {
-			width = qMax((width * real) / height, 1);
+			width = std::max((width * real) / height, 1);
 			height = real;
 		} else {
-			height = qMax((height * real) / width, 1);
+			height = std::max((height * real) / width, 1);
 			width = real;
 		}
-		_userPhoto = image->pixNoCache(
+		auto result = image->pixNoCache(
 			{ width, height },
 			{
-				.options = Images::Option::RoundCircle,
 				.outer = { size, size },
-			});
+			}).toImage();
+		result = Images::Round(
+			std::move(result),
+			ImageRoundRadius::AyuUserpic);
+		_userPhoto = Images::PixmapFast(std::move(result));
 		_userPhoto.setDevicePixelRatio(style::DevicePixelRatio());
 	} else {
 		auto filled = QImage(

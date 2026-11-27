@@ -26,9 +26,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/menu/menu_action.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/painter.h"
-#include "styles/style_boxes.h"
 #include "styles/style_info.h" // infoTopBarMenu
-#include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
 
 namespace MuteMenu {
@@ -69,7 +67,7 @@ void IconWithText::paintEvent(QPaintEvent *e) {
 class MuteItem final : public Ui::Menu::Action {
 public:
 	MuteItem(
-		not_null<RpWidget*> parent,
+		not_null<Ui::Menu::Menu*> parent,
 		const style::Menu &st,
 		Descriptor descriptor);
 
@@ -85,7 +83,7 @@ private:
 };
 
 MuteItem::MuteItem(
-	not_null<RpWidget*> parent,
+	not_null<Ui::Menu::Menu*> parent,
 	const style::Menu &st,
 	Descriptor descriptor)
 : Ui::Menu::Action(
@@ -113,7 +111,7 @@ MuteItem::MuteItem(
 	}, lifetime());
 	_animation.stop();
 
-	setClickedCallback([=] {
+	setActionTriggered([=] {
 		descriptor.updateMutePeriod(_isMuted ? 0 : kMuteForeverValue);
 	});
 }
@@ -295,6 +293,15 @@ Descriptor DefaultDescriptor(
 	};
 }
 
+bool ToggleMuteForever(not_null<Data::Thread*> thread) {
+	const auto settings = &thread->owner().notifySettings();
+	const auto muted = !settings->isMuted(thread);
+	settings->update(thread, muted
+		? Data::MuteValue{ .forever = true }
+		: Data::MuteValue{ .unmute = true });
+	return muted;
+}
+
 void FillMuteMenu(
 		not_null<Ui::PopupMenu*> menu,
 		Descriptor descriptor,
@@ -340,7 +347,7 @@ void FillMuteMenu(
 		};
 
 		auto item = base::make_unique_q<IconWithText>(
-			menu,
+			menu->menu(),
 			st,
 			Ui::Menu::CreateAction(
 				menu->menu().get(),
@@ -361,7 +368,10 @@ void FillMuteMenu(
 		&st::menuIconMuteFor);
 
 	menu->addAction(
-		base::make_unique_q<MuteItem>(menu, menu->st().menu, descriptor));
+		base::make_unique_q<MuteItem>(
+			menu->menu(),
+			menu->st().menu,
+			descriptor));
 }
 
 void SetupMuteMenu(

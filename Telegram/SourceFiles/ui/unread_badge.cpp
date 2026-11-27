@@ -17,10 +17,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/painter.h"
 #include "ui/rect.h"
 #include "ui/power_saving.h"
+#include "ui/text/text_custom_emoji.h"
 #include "ui/unread_badge_paint.h"
 #include "styles/style_dialogs.h"
 
 // AyuGram includes
+#include "ayu/ayu_settings.h"
 #include "ayu/utils/telegram_helpers.h"
 #include "styles/style_info.h"
 
@@ -29,13 +31,101 @@ namespace Ui {
 namespace {
 
 constexpr auto kPlayStatusLimit = 12;
+constexpr auto kBotVerifiedScale = 0.88;
+
+class ScaledBotVerifiedEmoji final : public Ui::Text::CustomEmoji {
+public:
+	ScaledBotVerifiedEmoji(
+		std::unique_ptr<Ui::Text::CustomEmoji> wrapped,
+		int innerSize,
+		int outerSize);
+
+	int width() override;
+	QString entityData() override;
+	void paint(QPainter &p, const Context &context) override;
+	void unload() override;
+	bool ready() override;
+	bool readyInDefaultState() override;
+
+private:
+	const std::unique_ptr<Ui::Text::CustomEmoji> _wrapped;
+	const int _innerSize = 0;
+	const int _outerSize = 0;
+	QImage _frame;
+	QColor _frameColor;
+
+};
+
+ScaledBotVerifiedEmoji::ScaledBotVerifiedEmoji(
+	std::unique_ptr<Ui::Text::CustomEmoji> wrapped,
+	int innerSize,
+	int outerSize)
+: _wrapped(std::move(wrapped))
+, _innerSize(innerSize)
+, _outerSize(outerSize) {
+}
+
+int ScaledBotVerifiedEmoji::width() {
+	return _outerSize;
+}
+
+QString ScaledBotVerifiedEmoji::entityData() {
+	return _wrapped->entityData();
+}
+
+void ScaledBotVerifiedEmoji::paint(QPainter &p, const Context &context) {
+	if (_frame.isNull() || _frameColor != context.textColor) {
+		if (!_wrapped->ready()) {
+			return;
+		}
+		const auto ratio = style::DevicePixelRatio();
+		const auto sourcePx = Data::FrameSizeFromTag(
+			Data::CustomEmojiSizeTag::Isolated);
+		_frame = QImage(
+			QSize(sourcePx, sourcePx),
+			QImage::Format_ARGB32_Premultiplied);
+		_frame.setDevicePixelRatio(ratio);
+		_frame.fill(Qt::transparent);
+
+		auto painter = QPainter(&_frame);
+		painter.translate(-context.position);
+		const auto was = context.internal.forceFirstFrame;
+		context.internal.forceFirstFrame = true;
+		_wrapped->paint(painter, context);
+		context.internal.forceFirstFrame = was;
+		painter.end();
+
+		_frame = _frame.scaled(
+			QSize(_innerSize, _innerSize) * ratio,
+			Qt::IgnoreAspectRatio,
+			Qt::SmoothTransformation);
+		_frameColor = context.textColor;
+	}
+	const auto skip = (_outerSize - _innerSize) / 2;
+	p.drawImage(context.position + QPoint(skip, skip), _frame);
+}
+
+void ScaledBotVerifiedEmoji::unload() {
+	_wrapped->unload();
+}
+
+bool ScaledBotVerifiedEmoji::ready() {
+	return !_frame.isNull() || _wrapped->ready();
+}
+
+bool ScaledBotVerifiedEmoji::readyInDefaultState() {
+	return !_frame.isNull() || _wrapped->ready();
+}
 
 } // namespace
 
 struct PeerBadge::EmojiStatus {
 	EmojiStatusId id;
 	std::unique_ptr<Ui::Text::CustomEmoji> emoji;
+	QPoint lastPosition;
+	QColor lastColor;
 	int skip = 0;
+	bool painted = false;
 };
 
 struct PeerBadge::BotVerifiedData {
@@ -154,9 +244,15 @@ PeerBadge::~PeerBadge() = default;
 int PeerBadge::drawGetWidth(Painter &p, Descriptor &&descriptor) {
 	Expects(descriptor.customEmojiRepaint != nullptr);
 
+	const auto &settings = AyuSettings::getInstance();
+	const auto hidePremiumStatuses = settings.hidePremiumStatuses();
+
 	const auto peer = descriptor.peer;
 	if ((descriptor.scam && (peer->isScam() || peer->isFake()))
 		|| (descriptor.direct && peer->isMonoforum())) {
+		if (_emojiStatus) {
+			_emojiStatus->painted = false;
+		}
 		return drawTextBadge(p, descriptor);
 	}
 	const auto verifyCheck = descriptor.verified && peer->isVerified();
@@ -174,47 +270,60 @@ int PeerBadge::drawGetWidth(Painter &p, Descriptor &&descriptor) {
 			|| descriptor.bothVerifyAndStatus
 			|| !emojiStatus);
 	const auto paintEmoji = emojiStatus
-		&& (!paintVerify || descriptor.bothVerifyAndStatus);
-	const auto paintStar = premiumStar && !paintVerify;
+		&& (!paintVerify || descriptor.bothVerifyAndStatus)
+		&& !hidePremiumStatuses;
+	const auto paintStar = premiumStar && !paintVerify
+		&& !hidePremiumStatuses;
 
 	const auto paintExteraCustom =
-		isCustomBadgePeer(getBareID(peer));
-	const auto paintExteraDev =
-		isExteraPeer(getBareID(peer)) && (!paintEmoji || descriptor.bothVerifyAndStatus) && !paintExteraCustom;
-	const auto paintExteraSupporter = !paintExteraDev &&
-		isSupporterPeer(getBareID(peer)) && (!paintEmoji || descriptor.bothVerifyAndStatus) && !paintExteraCustom;
-	const auto exteraWidth = paintExteraDev
-								 ? descriptor.exteraOfficial->width()
-								 : paintExteraSupporter
-									   ? descriptor.exteraSupporter->width()
-									   : 0;
-
-	const auto exteraCustomWidth = descriptor.premium->width() - 4 * ((st::emojiSize - Ui::Text::AdjustCustomEmojiSize(st::emojiSize)) / 2);
+		isCustomBadgePeer(getBareID(peer)) && !hidePremiumStatuses;
+	const auto paintExteraDev = isExteraPeer(getBareID(peer))
+		&& !paintExteraCustom
+		&& !hidePremiumStatuses;
+	const auto paintExteraSupporter = !paintExteraDev
+		&& isSupporterPeer(getBareID(peer))
+		&& !paintExteraCustom
+		&& !hidePremiumStatuses;
+	const auto paintExtera = paintExteraDev || paintExteraSupporter;
+	auto exteraWidth = 0;
+	if (paintExteraDev) {
+		exteraWidth = descriptor.exteraOfficial->width();
+	} else if (paintExteraSupporter) {
+		exteraWidth = descriptor.exteraSupporter->width();
+	}
+	const auto customEmojiSkip = (st::emojiSize
+		- Ui::Text::AdjustCustomEmojiSize(st::emojiSize)) / 2;
+	const auto exteraCustomWidth = paintExteraCustom
+		? descriptor.premium->width() - 4 * customEmojiSkip
+		: 0;
+	const auto verifyWidth = paintVerify ? descriptor.verified->width() : 0;
+	const auto verifyAfterEmojiWidth = (paintVerify && !paintExtera)
+		? verifyWidth
+		: 0;
 
 	auto result = 0;
 	if (paintEmoji) {
 		auto &rectForName = descriptor.rectForName;
-		const auto verifyWidth = descriptor.verified->width();
-		if (paintVerify) {
-			rectForName.setWidth(rectForName.width() - verifyWidth);
+		if (verifyAfterEmojiWidth) {
+			rectForName.setWidth(rectForName.width() - verifyAfterEmojiWidth);
 		}
 		if (paintExteraCustom) {
 			rectForName.setWidth(rectForName.width() - exteraCustomWidth);
 		}
-		if (paintExteraDev || paintExteraSupporter) {
+		if (paintExtera) {
 			rectForName.setWidth(rectForName.width() - exteraWidth);
 		}
 		result += drawPremiumEmojiStatus(p, descriptor);
-		if (!paintVerify && !paintExteraCustom && !paintExteraDev && !paintExteraSupporter) {
+		if (!paintVerify && !paintExteraCustom && !paintExtera) {
 			return result;
 		}
-		if (paintVerify) {
-			rectForName.setWidth(rectForName.width() + verifyWidth);
+		if (verifyAfterEmojiWidth) {
+			rectForName.setWidth(rectForName.width() + verifyAfterEmojiWidth);
 		}
 		if (paintExteraCustom) {
 			rectForName.setWidth(rectForName.width() + exteraCustomWidth);
 		}
-		if (paintExteraDev || paintExteraSupporter) {
+		if (paintExtera) {
 			rectForName.setWidth(rectForName.width() + exteraWidth);
 		}
 		descriptor.nameWidth += result;
@@ -222,7 +331,6 @@ int PeerBadge::drawGetWidth(Painter &p, Descriptor &&descriptor) {
 
 	if (paintExteraCustom) {
 		auto &rectForName = descriptor.rectForName;
-		const auto verifyWidth = descriptor.verified->width();
 		if (paintVerify) {
 			rectForName.setWidth(rectForName.width() - verifyWidth);
 		}
@@ -234,9 +342,11 @@ int PeerBadge::drawGetWidth(Painter &p, Descriptor &&descriptor) {
 			rectForName.setWidth(rectForName.width() + verifyWidth);
 		}
 		descriptor.nameWidth += result;
+	} else if (_emojiStatus) {
+		_emojiStatus->painted = false;
 	}
 
-	if (paintExteraDev || paintExteraSupporter) {
+	if (paintExtera) {
 		if (paintStar) {
 			auto &rectForName = descriptor.rectForName;
 			rectForName.setWidth(rectForName.width() - exteraWidth);
@@ -244,7 +354,11 @@ int PeerBadge::drawGetWidth(Painter &p, Descriptor &&descriptor) {
 			rectForName.setWidth(rectForName.width() + exteraWidth);
 			descriptor.nameWidth += result;
 		}
-		result += paintExteraDev ? drawExteraOfficial(p, descriptor) : drawExteraSupporter(p, descriptor);
+		if (paintExteraDev) {
+			result += drawExteraOfficial(p, descriptor);
+		} else {
+			result += drawExteraSupporter(p, descriptor);
+		}
 		return result;
 	}
 
@@ -277,7 +391,7 @@ int PeerBadge::drawTextBadge(Painter &p, const Descriptor &descriptor) {
 	const auto rectForName = descriptor.rectForName;
 	const auto rect = QRect(
 		(rectForName.x()
-			+ qMin(
+			+ std::min(
 				descriptor.nameWidth + st::dialogsScamSkip,
 				rectForName.width() - width)),
 		rectForName.y() + (rectForName.height() - height) / 2,
@@ -301,7 +415,7 @@ int PeerBadge::drawVerifyCheck(Painter &p, const Descriptor &descriptor) {
 	const auto nameWidth = descriptor.nameWidth;
 	descriptor.verified->paint(
 		p,
-		rectForName.x() + qMin(nameWidth, rectForName.width() - iconw),
+		rectForName.x() + std::min(nameWidth, rectForName.width() - iconw),
 		rectForName.y(),
 		descriptor.outerWidth);
 	return iconw;
@@ -315,7 +429,7 @@ int PeerBadge::drawPremiumEmojiStatus(
 	const auto rectForName = descriptor.rectForName;
 	const auto iconw = descriptor.premium->width() + st::infoVerifiedCheckPosition.x();
 	const auto iconx = rectForName.x()
-		+ qMin(descriptor.nameWidth, rectForName.width() - iconw);
+		+ std::min(descriptor.nameWidth, rectForName.width() - iconw);
 	const auto icony = rectForName.y();
 	if (!_emojiStatus) {
 		_emojiStatus = std::make_unique<EmojiStatus>();
@@ -327,18 +441,24 @@ int PeerBadge::drawPremiumEmojiStatus(
 		using namespace Ui::Text;
 		auto &manager = peer->session().data().customEmojiManager();
 		_emojiStatus->id = id;
-		_emojiStatus->emoji = std::make_unique<LimitedLoopsEmoji>(
+		_emojiStatus->emoji = MakeWrappedEmoji<LimitedLoopsEmoji>(
 			manager.create(
 				Data::EmojiStatusCustomId(id),
 				descriptor.customEmojiRepaint),
 			kPlayStatusLimit);
 	}
+	if (!_emojiStatus->emoji) {
+		return 0;
+	}
+	_emojiStatus->lastPosition = QPoint(
+		iconx - 2 * _emojiStatus->skip,
+		icony + _emojiStatus->skip);
+	_emojiStatus->lastColor = (*descriptor.premiumFg)->c;
+	_emojiStatus->painted = true;
 	_emojiStatus->emoji->paint(p, {
-		.textColor = (*descriptor.premiumFg)->c,
+		.textColor = _emojiStatus->lastColor,
 		.now = descriptor.now,
-		.position = QPoint(
-			iconx - 2 * _emojiStatus->skip,
-			icony + _emojiStatus->skip),
+		.position = _emojiStatus->lastPosition,
 		.paused = descriptor.paused || On(PowerSaving::kEmojiStatus),
 	});
 	return iconw - 4 * _emojiStatus->skip;
@@ -385,7 +505,7 @@ int PeerBadge::drawPremiumStar(Painter &p, const Descriptor &descriptor) {
 	const auto rectForName = descriptor.rectForName;
 	const auto iconw = descriptor.premium->width();
 	const auto iconx = rectForName.x()
-		+ qMin(descriptor.nameWidth, rectForName.width() - iconw);
+		+ std::min(descriptor.nameWidth, rectForName.width() - iconw);
 	const auto icony = rectForName.y();
 	_emojiStatus = nullptr;
 	descriptor.premium->paint(p, iconx, icony, descriptor.outerWidth);
@@ -414,6 +534,41 @@ int PeerBadge::drawExteraSupporter(Painter &p, const Descriptor &descriptor) {
 		rectForName.y(),
 		descriptor.outerWidth);
 	return iconw;
+}
+
+QRect PeerBadge::emojiStatusRect() const {
+	if (!_emojiStatus || !_emojiStatus->emoji || !_emojiStatus->painted) {
+		return QRect();
+	}
+	return QRect(
+		_emojiStatus->lastPosition,
+		Size(st::emojiSize - 2 * _emojiStatus->skip));
+}
+
+void PeerBadge::paintEmojiStatusFrame(
+		QPainter &p,
+		crl::time now,
+		bool paused) {
+	if (!_emojiStatus || !_emojiStatus->emoji || !_emojiStatus->painted) {
+		return;
+	}
+	paintEmojiStatusFrame(p, now, paused, _emojiStatus->lastPosition);
+}
+
+void PeerBadge::paintEmojiStatusFrame(
+		QPainter &p,
+		crl::time now,
+		bool paused,
+		QPoint position) {
+	if (!_emojiStatus || !_emojiStatus->emoji || !_emojiStatus->painted) {
+		return;
+	}
+	_emojiStatus->emoji->paint(p, {
+		.textColor = _emojiStatus->lastColor,
+		.now = now,
+		.position = position,
+		.paused = paused || On(PowerSaving::kEmojiStatus),
+	});
 }
 
 void PeerBadge::unload() {
@@ -446,10 +601,15 @@ void PeerBadge::set(
 		_botVerifiedData = std::make_unique<BotVerifiedData>();
 	}
 	if (details->iconId) {
-		_botVerifiedData->icon = std::make_unique<Ui::Text::FirstFrameEmoji>(
+		const auto outer = st::emojiSize;
+		const auto inner = int(base::SafeRound(
+			st::emojiSize * kBotVerifiedScale));
+		_botVerifiedData->icon = MakeWrappedEmoji<ScaledBotVerifiedEmoji>(
 			factory(
 				Data::SerializeCustomEmojiId(details->iconId),
-				{ .repaint = repaint }));
+				{ .repaint = repaint }),
+			inner,
+			outer);
 	}
 }
 
@@ -465,7 +625,7 @@ int PeerBadge::drawVerified(
 		icon->paint(p, {
 			.textColor = st.color->c,
 			.now = crl::now(),
-			.position = position,
+			.position = position + st.position,
 		});
 		return icon->width();
 	}

@@ -8,6 +8,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "chat_helpers/ttl_media_layer_widget.h"
 
 #include "base/event_filter.h"
+#include "core/application.h"
+#include "core/core_screenshot_protection.h"
 #include "data/data_document.h"
 #include "data/data_session.h"
 #include "editor/editor_layer_widget.h"
@@ -166,8 +168,8 @@ PreviewWrap::PreviewWrap(
 
 	const auto session = &_item->history()->session();
 	session->data().viewRepaintRequest(
-	) | rpl::on_next([=](not_null<const HistoryView::Element*> view) {
-		if (view == _element.get()) {
+	) | rpl::on_next([=](Data::RequestViewRepaint data) {
+		if (data.view == _element.get()) {
 			update(_elementGeometry);
 		}
 	}, lifetime());
@@ -201,13 +203,12 @@ PreviewWrap::PreviewWrap(
 	{
 		const auto close = Ui::CreateChild<Ui::RoundButton>(
 			this,
-			item->out() || settings.saveDeletedMessages
+			item->out() || settings.saveDeletedMessages()
 				? tr::lng_close()
 				: tr::lng_ttl_voice_close_in(),
 			st::ttlMediaButton);
 		close->setFullRadius(true);
 		close->setClickedCallback(closeCallback);
-		close->setTextTransform(Ui::RoundButton::TextTransform::NoTransform);
 
 		rpl::combine(
 			sizeValue(),
@@ -235,8 +236,8 @@ PreviewWrap::PreviewWrap(
 					) | rpl::map(tr::rich),
 					tr::rich)
 			: (isRound
-				? settings.saveDeletedMessages ? tr::ayu_ExpiringVideoMessageNote : tr::lng_ttl_round_tooltip_in
-				: settings.saveDeletedMessages ? tr::ayu_ExpiringVoiceMessageNote : tr::lng_ttl_voice_tooltip_in)(tr::rich);
+				? settings.saveDeletedMessages() ? tr::ayu_ExpiringVideoMessageNote : tr::lng_ttl_round_tooltip_in
+				: settings.saveDeletedMessages() ? tr::ayu_ExpiringVoiceMessageNote : tr::lng_ttl_voice_tooltip_in)(tr::rich);
 		const auto tooltip = Ui::CreateChild<Ui::ImportantTooltip>(
 			this,
 			object_ptr<Ui::PaddingWrap<Ui::FlatLabel>>(
@@ -330,6 +331,7 @@ void PreviewWrap::paintEvent(QPaintEvent *e) {
 			_style.get(),
 			Rect(_element->currentSize()),
 			Rect(_element->currentSize()),
+			Rect(_element->currentSize()),
 			!window()->isActiveWindow());
 		context.outbg = _element->hasOutLayout();
 		_element->draw(p, context);
@@ -384,6 +386,9 @@ void ShowTTLMediaLayerWidget(
 		parent,
 		std::move(preview));
 	layer->lifetime().add([] { ::Media::Player::instance()->stop(); });
+	Core::App().screenshotProtection().addContentReason(
+		rpl::single(true),
+		layer->lifetime());
 	base::install_event_filter(layer.get(), [=](not_null<QEvent*> e) {
 		if (e->type() == QEvent::KeyPress) {
 			const auto k = static_cast<QKeyEvent*>(e.get());

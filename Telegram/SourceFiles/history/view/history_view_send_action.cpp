@@ -22,7 +22,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
-#include "ayu/features/filters/shadow_ban_utils.h"
+#include "ayu/features/filters/filters_controller.h"
+
 
 namespace HistoryView {
 namespace {
@@ -67,13 +68,7 @@ bool SendActionPainter::updateNeedsAnimating(
 		return false;
 	}
 
-	const auto &settings = AyuSettings::getInstance();
-	if (settings.hideFromBlocked) {
-		if (user->isBlocked()) {
-			return false;
-		}
-	}
-	if (ShadowBanUtils::isShadowBanned(user->id.value & PeerId::kChatTypeMask)) {
+	if (FiltersController::isBlocked(user)) {
 		return false;
 	}
 
@@ -146,8 +141,10 @@ bool SendActionPainter::updateNeedsAnimating(
 	}, [&](const MTPDsendMessageEmojiInteractionSeen &) {
 		// #TODO interaction
 	}, [&](const MTPDsendMessageTextDraftAction &) {
+	}, [&](const MTPDsendMessageRichMessageDraftAction &) {
 	}, [&](const MTPDsendMessageCancelAction &) {
 		Unexpected("CancelAction here.");
+	}, [&](const auto &) {
 	});
 	return updateNeedsAnimating(now, true);
 }
@@ -401,17 +398,10 @@ bool SendActionPainter::updateNeedsAnimating(crl::time now, bool force) {
 	if (force
 		|| sendActionChanged
 		|| (sendActionResult && !anim::Disabled())) {
-		const auto left = 0;
-		const auto top = Ui::Emoji::GetCustomSkipNormal();
 		const auto width = _sendActionAnimation.width() + _animationLeft;
-		const auto height = std::max({
-			st::normalFont->height - top,
-			st::dialogsMiniPreviewTop + st::dialogsMiniPreview - top,
-			Ui::Emoji::GetCustomSizeNormal(),
-		});
 		_history->peer->owner().sendActionManager().updateAnimation({
 			_topic ? ((Data::Thread*)_topic) : _history,
-			{ left, top, width, height },
+			{ 0, 0, width, st::normalFont->height },
 			(force || sendActionChanged)
 		});
 	}

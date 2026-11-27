@@ -67,6 +67,7 @@ void PeerSearch::request(
 
 void PeerSearch::requestPeers() {
 	const auto requestId = _session->api().request(MTPcontacts_Search(
+		MTP_flags(0),
 		MTP_string(_query),
 		MTP_int(SearchPeopleLimit)
 	)).done([=](const MTPcontacts_Found &result, mtpRequestId requestId) {
@@ -98,7 +99,7 @@ void PeerSearch::requestSponsored() {
 			const MTPcontacts_SponsoredPeers &result,
 			mtpRequestId requestId) {
 		const auto &settings = AyuSettings::getInstance();
-		if (settings.disableAds) {
+		if (settings.disableAds()) {
 			finishSponsored(requestId, PeerSearchResult{});
 			return;
 		}

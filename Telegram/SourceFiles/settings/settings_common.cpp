@@ -7,17 +7,369 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "settings/settings_common.h"
 
+#include "base/timer.h"
 #include "lottie/lottie_icon.h"
+#include "menu/menu_send_details.h"
+#include "settings/settings_key_navigation.h"
+#include "ui/effects/animations.h"
+#include "ui/effects/premium_graphics.h"
+#include "ui/effects/premium_top_bar.h"
 #include "ui/painter.h"
+#include "ui/rect.h"
+#include "ui/search_field_controller.h"
 #include "ui/widgets/buttons.h"
+#include "ui/widgets/checkbox.h"
 #include "ui/widgets/continuous_sliders.h"
+#include "ui/widgets/elastic_scroll.h"
+#include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/labels.h"
+#include "ui/widgets/scroll_area.h"
 #include "ui/wrap/vertical_layout.h"
+#include "ui/text/text_entity.h"
+#include "styles/style_edit_peer_members.h"
+#include "styles/style_info.h"
+#include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
+#include "styles/style_widgets.h"
 
 #include <QAction>
 
 namespace Settings {
+namespace {
+
+[[nodiscard]] HighlightArgs MaybeFillFromRipple(
+		not_null<QWidget*> target,
+		HighlightArgs args) {
+	if (!args.rippleShape) {
+		return args;
+	}
+	const auto widget = target.get();
+	if (const auto icon = dynamic_cast<Ui::IconButton*>(widget)) {
+		const auto &st = icon->st();
+		args.shape = HighlightShape::Ellipse;
+		args.margin = QMargins(
+			st.rippleAreaPosition.x(),
+			st.rippleAreaPosition.y(),
+			st.width - st.rippleAreaPosition.x() - st.rippleAreaSize,
+			st.height - st.rippleAreaPosition.y() - st.rippleAreaSize);
+	} else if (const auto round = dynamic_cast<Ui::RoundButton*>(widget)) {
+		const auto &st = round->st();
+		args.shape = HighlightShape::Rect;
+		args.radius = st.radius ? st.radius : st::buttonRadius;
+	}
+	return args;
+}
+
+class HighlightOverlay final : public Ui::RpWidget {
+public:
+	HighlightOverlay(not_null<QWidget*> target, HighlightArgs &&args);
+
+protected:
+	bool eventFilter(QObject *o, QEvent *e) override;
+
+private:
+	enum class Phase {
+		Wait,
+		FadeIn,
+		Shown,
+		FadeOut,
+	};
+
+	void updateGeometryFromTarget();
+	void updateZOrder();
+	void startFadeIn();
+	void startFadeOut();
+	void nextPhase();
+	void nextPhaseIn(crl::time delay);
+	void finish();
+
+	const QPointer<QWidget> _target;
+	const HighlightArgs _args;
+	const style::color &_color;
+
+	Ui::Animations::Simple _animation;
+	base::Timer _phaseTimer;
+	Phase _phase = Phase::Wait;
+	bool _finishing = false;
+
+};
+
+HighlightOverlay::HighlightOverlay(
+	not_null<QWidget*> target,
+	HighlightArgs &&args)
+: RpWidget(target->parentWidget())
+, _target(target.get())
+, _args(MaybeFillFromRipple(target, std::move(args)))
+, _color(_args.color ? *_args.color : st::windowBgActive)
+, _phaseTimer([=] { nextPhase(); }) {
+	setAttribute(Qt::WA_TransparentForMouseEvents);
+
+	target->installEventFilter(this);
+
+	QObject::connect(
+		target.get(),
+		&QObject::destroyed,
+		this,
+		[this] { finish(); });
+
+	updateGeometryFromTarget();
+	updateZOrder();
+
+	paintRequest() | rpl::on_next([=](QRect clip) {
+		auto p = QPainter(this);
+
+		const auto progress = _animation.value(
+			(_phase == Phase::Wait || _phase == Phase::FadeOut) ? 0. : 1.);
+		const auto alpha = _args.opacity * progress;
+
+		auto color = _color->c;
+		color.setAlphaF(color.alphaF() * alpha);
+
+		p.setPen(Qt::NoPen);
+		p.setBrush(color);
+
+		const auto r = rect();
+		switch (_args.shape) {
+		case HighlightShape::Rect:
+			if (_args.radius > 0) {
+				PainterHighQualityEnabler hq(p);
+				p.drawRoundedRect(r, _args.radius, _args.radius);
+			} else {
+				p.drawRect(r);
+			}
+			break;
+		case HighlightShape::Ellipse:
+			PainterHighQualityEnabler hq(p);
+			p.drawEllipse(r);
+			break;
+		}
+	}, lifetime());
+
+	hide();
+	nextPhaseIn(_args.showDelay);
+}
+
+bool HighlightOverlay::eventFilter(QObject *o, QEvent *e) {
+	if (o != _target.data()) {
+		return false;
+	}
+	switch (e->type()) {
+	case QEvent::Move:
+	case QEvent::Resize:
+		updateGeometryFromTarget();
+		break;
+	case QEvent::ZOrderChange:
+		updateZOrder();
+		break;
+	case QEvent::Show:
+	case QEvent::Hide:
+		setVisible(!_target->isHidden());
+		break;
+	default:
+		break;
+	}
+	return false;
+}
+
+void HighlightOverlay::updateGeometryFromTarget() {
+	if (_target) {
+		setGeometry(_target->geometry().marginsRemoved(_args.margin));
+	}
+}
+
+void HighlightOverlay::updateZOrder() {
+	if (!_target) {
+		return;
+	}
+	if (_args.below) {
+		stackUnder(_target);
+	} else {
+		const auto parent = _target->parentWidget();
+		const auto siblings = parent ? parent->children() : QObjectList();
+		const auto it = ranges::find(siblings, _target.data());
+		const auto next = (it != siblings.end()) ? (it + 1) : it;
+		if (next != siblings.end()) {
+			if (const auto widget = qobject_cast<QWidget*>(*next)) {
+				stackUnder(widget);
+				return;
+			}
+		}
+		raise();
+	}
+}
+
+void HighlightOverlay::startFadeIn() {
+	show();
+
+	_phase = Phase::FadeIn;
+	_animation.start([=] {
+		update();
+		if (!_animation.animating()) {
+			_phase = Phase::Shown;
+			nextPhaseIn(_args.shownDuration);
+		}
+	}, 0., 1., _args.showDuration, anim::easeOutCubic);
+}
+
+void HighlightOverlay::startFadeOut() {
+	_phase = Phase::FadeOut;
+	_animation.start([=] {
+		update();
+		if (!_animation.animating()) {
+			finish();
+		}
+	}, 1., 0., _args.hideDuration, anim::easeInCubic);
+}
+
+void HighlightOverlay::nextPhase() {
+	switch (_phase) {
+	case Phase::Wait:
+		startFadeIn();
+		break;
+	case Phase::Shown:
+		startFadeOut();
+		break;
+	default:
+		Unexpected("Next phase called during Fade phase.");
+	}
+}
+
+void HighlightOverlay::nextPhaseIn(crl::time delay) {
+	if (!delay) {
+		_phaseTimer.cancel();
+		nextPhase();
+	} else {
+		_phaseTimer.callOnce(delay);
+	}
+}
+
+void HighlightOverlay::finish() {
+	if (_finishing) {
+		return;
+	}
+	_finishing = true;
+	_phaseTimer.cancel();
+	_animation.stop();
+	deleteLater();
+}
+
+} // namespace
+
+void HighlightWidget(QWidget *target, HighlightArgs &&args) {
+	if (!target) {
+		return;
+	}
+	if (args.scroll) {
+		ScrollToWidget(target);
+	}
+	for (auto parent = target->parentWidget()
+		; parent
+		; parent = parent->parentWidget()) {
+		if (const auto section = dynamic_cast<AbstractSection*>(parent)) {
+			section->setNavigationAnchor(target);
+			break;
+		}
+	}
+	new HighlightOverlay(target, std::move(args));
+}
+
+void ScrollToWidget(not_null<QWidget*> target) {
+	const auto scrollIn = [&](auto &&scroll) {
+		if (const auto inner = scroll->widget()) {
+			const auto globalPosition = target->mapToGlobal(QPoint(0, 0));
+			const auto localPosition = inner->mapFromGlobal(globalPosition);
+			const auto localTop = localPosition.y();
+			const auto targetHeight = target->height();
+			const auto scrollHeight = scroll->height();
+			const auto centered = localTop - (scrollHeight - targetHeight) / 2;
+			const auto top = std::clamp(centered, 0, scroll->scrollTopMax());
+			scroll->scrollToY(top);
+		}
+	};
+	for (auto parent = target->parentWidget()
+		; parent
+		; parent = parent->parentWidget()) {
+		if (const auto scroll = dynamic_cast<Ui::ScrollArea*>(parent)) {
+			scrollIn(scroll);
+			return;
+		}
+		if (const auto scroll = dynamic_cast<Ui::ElasticScroll*>(parent)) {
+			scrollIn(scroll);
+			return;
+		}
+	}
+}
+
+void RevealWidget(not_null<QWidget*> target, int margin) {
+	const auto scrollIn = [&](auto &&scroll) {
+		if (const auto inner = scroll->widget()) {
+			const auto globalPosition = target->mapToGlobal(QPoint(0, 0));
+			const auto localTop = inner->mapFromGlobal(globalPosition).y();
+			scroll->scrollToY(
+				localTop - margin,
+				localTop + target->height() + margin);
+		}
+	};
+	for (auto parent = target->parentWidget()
+		; parent
+		; parent = parent->parentWidget()) {
+		if (const auto scroll = dynamic_cast<Ui::ScrollArea*>(parent)) {
+			scrollIn(scroll);
+			return;
+		}
+		if (const auto scroll = dynamic_cast<Ui::ElasticScroll*>(parent)) {
+			scrollIn(scroll);
+			return;
+		}
+	}
+}
+
+HighlightArgs SubsectionTitleHighlight() {
+	const auto radius = st::roundRadiusSmall;
+	return { .margin = { -radius, 0, -radius, 0 }, .radius = radius };
+}
+
+AbstractSection::AbstractSection(
+	QWidget *parent,
+	not_null<Window::SessionController*> controller)
+: _controller(controller) {
+}
+
+AbstractSection::~AbstractSection() = default;
+
+SendMenu::Details AbstractSection::sendMenuDetails() const {
+	return {};
+}
+
+bool AbstractSection::processChosenSticker(ChatHelpers::FileChosen &&) {
+	return false;
+}
+
+void AbstractSection::build(
+		not_null<Ui::VerticalLayout*> container,
+		SectionBuildMethod method) {
+	method(
+		container,
+		_controller,
+		showOtherMethod(),
+		_showFinished.events());
+}
+
+void AbstractSection::keyPressEvent(QKeyEvent *e) {
+	if (!_keyNavigation) {
+		_keyNavigation = std::make_unique<KeyNavigation>(this);
+	}
+	if (!_keyNavigation->handle(e)) {
+		RpWidget::keyPressEvent(e);
+	}
+}
+
+void AbstractSection::setNavigationAnchor(not_null<QWidget*> widget) {
+	if (!_keyNavigation) {
+		_keyNavigation = std::make_unique<KeyNavigation>(this);
+	}
+	_keyNavigation->anchorTo(widget);
+}
 
 Icon::Icon(IconDescriptor descriptor) : _icon(descriptor.icon) {
 	const auto background = [&]() -> const style::color* {
@@ -178,6 +530,60 @@ void CreateRightLabel(
 		}, name->lifetime());
 	}
 	name->setAttribute(Qt::WA_TransparentForMouseEvents);
+}
+
+SeparatedToggle AddSeparatedToggle(
+		not_null<Button*> button,
+		const style::SettingsButton &st,
+		bool checked) {
+	const auto container = button->parentWidget();
+	const auto toggle = Ui::CreateChild<Button>(container, nullptr, st);
+	const auto checkView = button->lifetime().make_state<Ui::ToggleView>(
+		st.toggle,
+		checked,
+		[=] { toggle->update(); });
+
+	const auto separator = Ui::CreateChild<Ui::RpWidget>(container);
+	separator->paintRequest(
+	) | rpl::on_next([=, bg = st.textBgOver] {
+		auto p = QPainter(separator);
+		p.fillRect(separator->rect(), bg);
+	}, separator->lifetime());
+	const auto separatorHeight = 2 * st.toggle.border + st.toggle.diameter;
+	button->geometryValue(
+	) | rpl::on_next([=](const QRect &r) {
+		const auto width = st::rightsButtonToggleWidth;
+		toggle->setGeometry(
+			r.x() + r.width() - width,
+			r.y(),
+			width,
+			r.height());
+		separator->setGeometry(
+			toggle->x() - st::lineWidth,
+			r.y() + (r.height() - separatorHeight) / 2,
+			st::lineWidth,
+			separatorHeight);
+	}, toggle->lifetime());
+
+	const auto checkWidget = Ui::CreateChild<Ui::RpWidget>(toggle);
+	checkWidget->resize(checkView->getSize());
+	checkWidget->paintRequest(
+	) | rpl::on_next([=] {
+		auto p = QPainter(checkWidget);
+		checkView->paint(p, 0, 0, checkWidget->width());
+	}, checkWidget->lifetime());
+	toggle->sizeValue(
+	) | rpl::on_next([=, &st](const QSize &s) {
+		checkWidget->moveToRight(
+			st.toggleSkip,
+			(s.height() - checkWidget->height()) / 2);
+	}, toggle->lifetime());
+
+	separator->show();
+	checkWidget->show();
+	toggle->show();
+
+	return { toggle, checkView };
 }
 
 not_null<Button*> AddButtonWithLabel(
@@ -352,6 +758,122 @@ void AddLottieIconWithCircle(
 	iconRow->geometryValue() | rpl::on_next([=](const QRect &g) {
 		circle->setGeometry(g);
 	}, circle->lifetime());
+}
+
+void AddPremiumStar(
+		not_null<Button*> button,
+		bool credits,
+		Fn<bool()> isPaused) {
+	const auto stops = credits
+		? Ui::Premium::CreditsIconGradientStops()
+		: Ui::Premium::ButtonGradientStops();
+
+	const auto ministarsContainer = Ui::CreateChild<Ui::RpWidget>(button);
+	const auto &buttonSt = button->st();
+	const auto fullHeight = buttonSt.height
+		+ rect::m::sum::v(buttonSt.padding);
+	using MiniStars = Ui::Premium::ColoredMiniStars;
+	const auto ministars = button->lifetime().make_state<MiniStars>(
+		ministarsContainer,
+		false);
+	ministars->setColorOverride(stops);
+
+	const auto isPausedValue
+		= button->lifetime().make_state<rpl::variable<bool>>(isPaused());
+	isPausedValue->value() | rpl::on_next([=](bool value) {
+		ministars->setPaused(value);
+	}, ministarsContainer->lifetime());
+
+	ministarsContainer->paintRequest(
+	) | rpl::on_next([=] {
+		(*isPausedValue) = isPaused();
+		auto p = QPainter(ministarsContainer);
+		{
+			constexpr auto kScale = 0.35;
+			const auto r = ministarsContainer->rect();
+			p.translate(r.center());
+			p.scale(kScale, kScale);
+			p.translate(-r.center());
+		}
+		// remove cringe stars animation
+		// ministars->paint(p);
+	}, ministarsContainer->lifetime());
+
+	const auto badge = Ui::CreateChild<Ui::RpWidget>(button.get());
+
+	auto star = [&] {
+		const auto factor = style::DevicePixelRatio();
+		const auto size = Size(st::settingsButtonNoIcon.style.font->ascent);
+		auto image = QImage(
+			size * factor,
+			QImage::Format_ARGB32_Premultiplied);
+		image.setDevicePixelRatio(factor);
+		image.fill(Qt::transparent);
+		{
+			auto p = QPainter(&image);
+			auto star = QSvgRenderer(Ui::Premium::ColorizedSvg(stops));
+			star.render(&p, Rect(size));
+		}
+		return image;
+	}();
+	badge->resize(star.size() / style::DevicePixelRatio());
+	badge->paintRequest(
+	) | rpl::on_next([=] {
+		auto p = QPainter(badge);
+		p.drawImage(0, 0, star);
+	}, badge->lifetime());
+
+	button->sizeValue(
+	) | rpl::on_next([=](const QSize &s) {
+		badge->moveToLeft(
+			button->st().iconLeft
+				+ (st::menuIconShop.width() - badge->width()) / 2,
+			(s.height() - badge->height()) / 2);
+		ministarsContainer->moveToLeft(
+			badge->x() - (fullHeight - badge->height()) / 2,
+			0);
+	}, badge->lifetime());
+
+	ministarsContainer->resize(fullHeight, fullHeight);
+	ministars->setCenter(ministarsContainer->rect());
+}
+
+SectionSearchRow CreateSectionSearchRow(
+		not_null<QWidget*> parent,
+		const QString &query) {
+	auto controller = std::make_unique<Ui::SearchFieldController>(query);
+	auto rowView = controller->createRowView(
+		parent,
+		st::infoLayerMediaSearch);
+	const auto row = rowView.wrap.release();
+	const auto field = rowView.field.data();
+	row->show();
+	return {
+		.controller = std::move(controller),
+		.row = row,
+		.field = field,
+	};
+}
+
+QStringList SearchWords(const QString &text) {
+	auto simple = text;
+	return TextUtilities::PrepareSearchWords(simple.replace('#', ' '));
+}
+
+bool MatchesWords(const QStringList &terms, const QStringList &words) {
+	for (const auto &word : words) {
+		auto found = false;
+		for (const auto &term : terms) {
+			if (term.startsWith(word)) {
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			return false;
+		}
+	}
+	return true;
 }
 
 } // namespace Settings

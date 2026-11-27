@@ -24,6 +24,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <QtWidgets/QApplication>
 
+// AyuGram includes
+#include "ayu/ui/ayu_userpic.h"
+
+
 namespace Dialogs {
 
 struct TopPeersStrip::Entry {
@@ -220,7 +224,7 @@ void TopPeersStrip::stripWheelEvent(QWheelEvent *e) {
 			return;
 		}
 	}
-	const auto vertical = qAbs(fullDelta.x()) < qAbs(fullDelta.y());
+	const auto vertical = std::abs(fullDelta.x()) < std::abs(fullDelta.y());
 	if (_scrollingLock == Qt::Orientation() && phase != Qt::NoScrollPhase) {
 		_scrollingLock = vertical ? Qt::Vertical : Qt::Horizontal;
 	}
@@ -397,7 +401,7 @@ int TopPeersStrip::clearPressed() {
 	const auto pressed = std::exchange(_pressed, -1);
 	if (pressed >= 0) {
 		Assert(pressed < _entries.size());
-		auto &entry = _entries[pressed];
+		const auto &entry = _entries[pressed];
 		if (entry.ripple) {
 			entry.ripple->lastStop();
 		}
@@ -837,9 +841,10 @@ void TopPeersStrip::paintUserpic(
 		pen.setWidthF(stroke * online);
 		q.setPen(pen);
 		q.setBrush(st::dialogsOnlineBadgeFg);
+		const auto badge = AyuUserpic::OnlineBadgePosition(size, onlineSize, stroke);
 		q.drawEllipse(QRectF(
-			size - skip.x() - onlineSize,
-			size - skip.y() - onlineSize,
+			badge.x(),
+			badge.y(),
 			onlineSize,
 			onlineSize
 		).marginsRemoved({ shrink, shrink, shrink, shrink }));
