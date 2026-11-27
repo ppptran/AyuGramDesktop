@@ -127,14 +127,27 @@ jobs:
                 rm -rf /tmp/ada
               fi &&
 
-              if ! find /usr/local /usr -name 'libtlottie*' 2>/dev/null | grep -q .; then
+              if [ ! -f /usr/local/lib/libtlottie.a ] && [ ! -f /usr/local/lib64/libtlottie.a ]; then
+                rm -rf /tmp/rlottie &&
                 git clone --depth 1 https://github.com/desktop-app/rlottie.git /tmp/rlottie &&
                 cmake -S /tmp/rlottie -B /tmp/rlottie/build \
-                  -DLIB_INSTALL_DIR=lib \
-                  -DWITH_AEMU=OFF \
+                  -DLOTTIE_MODULE=OFF \
+                  -DBUILD_SHARED_LIBS=OFF \
                   -DCMAKE_BUILD_TYPE=Release &&
                 cmake --build /tmp/rlottie/build -j\$(nproc) &&
                 cmake --install /tmp/rlottie/build &&
+                mkdir -p /usr/local/lib /usr/local/lib64 &&
+                find /tmp/rlottie/build /usr/local -name '*lottie*' 2>/dev/null || true &&
+                for f in \$(find /tmp/rlottie/build -name 'lib*lottie*.a' -o -name 'lib*lottie*.so*' 2>/dev/null); do
+                  cp -av \"\$f\" /usr/local/lib/ || true
+                  cp -av \"\$f\" /usr/local/lib64/ || true
+                done &&
+                if [ -f /usr/local/lib/librlottie.a ] && [ ! -f /usr/local/lib/libtlottie.a ]; then
+                  cp -av /usr/local/lib/librlottie.a /usr/local/lib/libtlottie.a
+                fi &&
+                if [ -f /usr/local/lib64/librlottie.a ] && [ ! -f /usr/local/lib64/libtlottie.a ]; then
+                  cp -av /usr/local/lib64/librlottie.a /usr/local/lib64/libtlottie.a
+                fi &&
                 ldconfig || true &&
                 rm -rf /tmp/rlottie
               fi &&
