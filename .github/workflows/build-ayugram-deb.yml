@@ -74,8 +74,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: out
-          key: ayugram-out-${{ runner.os }}-${{ env.VERSION }}
+          key: ayugram-out-${{ runner.os }}-${{ env.VERSION }}-${{ env.UPSTREAM_COMMIT }}
           restore-keys: |
+            ayugram-out-${{ runner.os }}-${{ env.VERSION }}-
             ayugram-out-${{ runner.os }}-
 
       # ------------------------------------------------------------
@@ -85,8 +86,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-${{ env.VERSION }}
+          key: ccache-${{ runner.os }}-${{ env.VERSION }}-${{ env.UPSTREAM_COMMIT }}
           restore-keys: |
+            ccache-${{ runner.os }}-${{ env.VERSION }}-
             ccache-${{ runner.os }}-
 
       # ------------------------------------------------------------
@@ -98,7 +100,7 @@ jobs:
           sudo apt install -y fakeroot dpkg-dev
 
       # ------------------------------------------------------------
-      # Build AyuGram (Docker + ccache)
+      # Build AyuGram (Docker + ccache + ada)
       # ------------------------------------------------------------
       - name: Build AyuGram binary
         run: |
@@ -108,9 +110,22 @@ jobs:
             -v "$PWD:/usr/src/tdesktop" \
             ghcr.io/telegramdesktop/tdesktop/centos_env:latest \
             bash -c "
+              set -e
               mkdir -p out .ccache &&
               ccache -M 10G || true &&
               export PATH=/usr/lib64/ccache:\$PATH &&
+
+              if [ ! -f /usr/local/lib/cmake/ada/adaConfig.cmake ] && [ ! -f /usr/local/lib64/cmake/ada/adaConfig.cmake ]; then
+                git clone --depth 1 https://github.com/ada-url/ada.git /tmp/ada &&
+                cmake -S /tmp/ada -B /tmp/ada/build \
+                  -DADA_TESTING=OFF \
+                  -DADA_TOOLS=OFF \
+                  -DCMAKE_BUILD_TYPE=Release &&
+                cmake --build /tmp/ada/build -j\$(nproc) &&
+                cmake --install /tmp/ada/build &&
+                rm -rf /tmp/ada
+              fi &&
+
               /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
                 -D TDESKTOP_API_ID=2040 \
                 -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627
