@@ -211,19 +211,30 @@ jobs:
               fi
 
               if [ ! -f /usr/local/lib/libtlottie.a ]; then
-                rm -rf /tmp/rlottie
+                rm -rf /tmp/rlottie /tmp/rlottie_inst /tmp/tlottie_objs
                 git clone --depth 1 https://github.com/desktop-app/rlottie.git /tmp/rlottie
                 cmake -S /tmp/rlottie -B /tmp/rlottie/build \
                   -DLOTTIE_MODULE=OFF \
                   -DBUILD_SHARED_LIBS=OFF \
-                  -DCMAKE_BUILD_TYPE=Release
+                  -DCMAKE_BUILD_TYPE=Release \
+                  -DCMAKE_INSTALL_PREFIX=/tmp/rlottie_inst
                 cmake --build /tmp/rlottie/build -j$(nproc)
                 cmake --install /tmp/rlottie/build
-                g++ -O3 -fPIC -c /usr/src/tdesktop/out/tlottie_wrap.cpp -I/tmp/rlottie/inc -o /tmp/tlottie_wrap.o
-                mkdir -p /usr/local/lib /usr/local/lib64
-                ar rcs /usr/local/lib/libtlottie.a /tmp/tlottie_wrap.o
+
+                mkdir -p /tmp/tlottie_objs /usr/local/lib /usr/local/lib64
+                cp -av /tmp/rlottie_inst/include/* /usr/local/include/ 2>/dev/null || true
+
+                # Extract all object files from built rlottie static libraries
+                for lib in $(find /tmp/rlottie/build /tmp/rlottie_inst -name "lib*lottie*.a" 2>/dev/null); do
+                  (cd /tmp/tlottie_objs && ar x "$lib")
+                done
+
+                # Compile wrapper object file and merge everything into libtlottie.a
+                g++ -O3 -fPIC -c /usr/src/tdesktop/out/tlottie_wrap.cpp -I/tmp/rlottie/inc -o /tmp/tlottie_objs/tlottie_wrap.o
+                ar rcs /usr/local/lib/libtlottie.a /tmp/tlottie_objs/*.o
                 cp -av /usr/local/lib/libtlottie.a /usr/local/lib64/libtlottie.a
-                rm -rf /tmp/rlottie /tmp/tlottie_wrap.o
+                ldconfig || true
+                rm -rf /tmp/rlottie /tmp/rlottie_inst /tmp/tlottie_objs
               fi
               rm -f /usr/src/tdesktop/out/tlottie_wrap.cpp
 
