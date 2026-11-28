@@ -31,14 +31,16 @@ jobs:
         echo "COMMIT=$(git rev-parse HEAD)" >> $GITHUB_ENV
 
     # --------------------------------------------------
-    # Restore cache binary
+    # Restore cache binary (chỉ đọc: key thật của workflow .deb có
+    # suffix -abi..., khớp qua restore-keys, và không lưu cache đúp)
     # --------------------------------------------------
     - name: Restore AyuGram build cache
-      uses: actions/cache@v4
+      uses: actions/cache/restore@v4
       with:
         path: out
         key: ayugram-out-${{ runner.os }}-${{ env.VERSION }}
         restore-keys: |
+          ayugram-out-${{ runner.os }}-${{ env.VERSION }}-
           ayugram-out-${{ runner.os }}-
 
     # --------------------------------------------------
@@ -55,7 +57,7 @@ jobs:
     - name: Build AppImage
       run: |
         sudo apt update
-        sudo apt install -y wget fuse
+        sudo apt install -y wget
 
         wget -q https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
         chmod +x appimagetool-x86_64.AppImage
@@ -76,11 +78,12 @@ jobs:
         cp Telegram/Resources/art/icon256.png \
            AppDir/usr/share/icons/hicolor/256x256/apps/ayugram.png
 
-        # Desktop file (ROOT AppDir — BẮT BUỘC)
-        cat > AppDir/ayugram.desktop <<EOF
+        # Desktop file (ROOT AppDir — BẮT BUỘC), tên theo app-id
+        # com.ayugram.desktop để portal tìm thấy app info
+        cat > AppDir/com.ayugram.desktop.desktop <<EOF
         [Desktop Entry]
         Name=AyuGram
-        Exec=ayugram
+        Exec=AppRun
         Icon=ayugram
         Type=Application
         Categories=Network;InstantMessaging;
@@ -88,7 +91,7 @@ jobs:
         EOF
 
         # Copy desktop file to standard location
-        cp AppDir/ayugram.desktop AppDir/usr/share/applications/
+        cp AppDir/com.ayugram.desktop.desktop AppDir/usr/share/applications/
 
         # AppRun
         cat > AppDir/AppRun <<'EOF'
@@ -98,8 +101,8 @@ jobs:
         EOF
         chmod +x AppDir/AppRun
 
-        # Build AppImage
-        ./appimagetool-x86_64.AppImage AppDir AyuGram-${VERSION}-x86_64.AppImage
+        # Build AppImage (extract-and-run: không cần FUSE trên runner)
+        ./appimagetool-x86_64.AppImage --appimage-extract-and-run AppDir AyuGram-${VERSION}-x86_64.AppImage
 
     # --------------------------------------------------
     # Release
